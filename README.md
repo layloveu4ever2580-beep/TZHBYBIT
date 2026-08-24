@@ -212,8 +212,10 @@ fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /
 echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
 # 3. Clone and configure
-git clone https://github.com/your-repo/Leby.git
-cd Leby
+cd /opt
+git clone https://github.com/layloveu4ever2580-beep/TZHBYBIT.git
+cd TZHBYBIT
+openssl rand -hex 32          # use this as WEBHOOK_SECRET below
 cat > .env << 'EOF'
 BYBIT_API_KEY=your_key
 BYBIT_API_SECRET=your_secret
@@ -226,9 +228,18 @@ EOF
 # 4. Build and run
 docker compose up -d --build
 
-# 5. Set up HTTPS with Caddy
-apt install -y caddy
-echo 'YOUR_IP.sslip.io { reverse_proxy localhost:10000 }' > /etc/caddy/Caddyfile
+# 5. Set up HTTPS with Caddy (official repo; the Ubuntu archive package lags)
+apt install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  | tee /etc/apt/sources.list.d/caddy-stable.list
+apt update && apt install -y caddy
+
+# sslip.io resolves YOUR_IP.sslip.io to YOUR_IP, so Let's Encrypt can issue a cert
+echo 'YOUR_IP.sslip.io {
+    reverse_proxy localhost:10000
+}' > /etc/caddy/Caddyfile
 systemctl restart caddy
 
 # 6. Open firewall
