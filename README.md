@@ -213,6 +213,9 @@ ssh root@YOUR_IP
 apt update && apt install -y docker.io docker-compose-v2
 fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+# Confirm both landed before continuing
+docker --version && docker compose version && swapon --show
 ```
 
 ### 2. Clone
@@ -387,6 +390,7 @@ curl -s localhost:10000/health     # does the app answer locally?
 
 Most common causes:
 
+- **Docker is not installed.** If `docker compose ps` prints `Command 'docker' not found`, step 1 was skipped. Caddy can be installed and serving TLS perfectly while there is no application behind it, so the browser error looks identical to a misconfiguration. Install `docker.io` and `docker-compose-v2`, then build.
 - **`PORT` missing from `.env`.** The compose file falls back to `5001`, so the container publishes on `127.0.0.1:5001` while Caddy proxies `10000`. Set `PORT=10000` and re-run `docker compose up -d --build`.
 - **Container never started.** Check `docker compose logs`. A React build killed by the OOM reaper on a 1 GB droplet means the swap step was skipped.
 - **Container is restarting in a loop.** Usually a bad `.env` value; the logs name the offending variable.
