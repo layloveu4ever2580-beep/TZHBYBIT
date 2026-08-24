@@ -243,25 +243,28 @@ cd TZHBYBIT
 
 ### 3. Configure
 
-Generate the webhook token on the droplet so it never passes through a clipboard or chat log:
-
-```bash
-openssl rand -hex 32
-```
-
-Then write the environment file. The quoted `'EOF'` keeps every value literal, so `$` in a secret is safe:
+Write the environment file. The quoted `'EOF'` keeps every value literal, so a `$` inside an API secret is safe:
 
 ```bash
 cat > .env << 'EOF'
 BYBIT_API_KEY=your_key
 BYBIT_API_SECRET=your_secret
 BYBIT_TESTNET=false
-WEBHOOK_SECRET=paste_the_openssl_output
+WEBHOOK_SECRET=
 ALLOWED_ORIGINS=same-origin
 PORT=10000
 EOF
 chmod 600 .env
 ```
+
+Now generate the webhook token and inject it, rather than pasting it by hand. Generating it on the droplet keeps it out of your clipboard and any chat log:
+
+```bash
+sed -i "s|^WEBHOOK_SECRET=.*|WEBHOOK_SECRET=$(openssl rand -hex 32)|" .env
+grep WEBHOOK_SECRET .env      # this value goes in the TradingView webhook URL
+```
+
+Leaving a literal placeholder in `WEBHOOK_SECRET` is worse than leaving it empty: `/health` will report `webhook_authenticated: true` while the endpoint is guarded by a string anyone reading this file can guess.
 
 `docker compose` reads this file at the repository root and fails if it is missing, so create it before building.
 
@@ -413,6 +416,23 @@ Most common causes:
 ### /health says `webhook_authenticated: false`
 
 `WEBHOOK_SECRET` is empty or was not read from `.env`. Until it is set, `/webhook` will act on any well-formed request that reaches it.
+
+### TradingView alerts fire but no trades appear
+
+Check the webhook URL includes `?token=<your secret>`. Without it the endpoint returns 401 and the alert fails silently, since TradingView does not surface the response. Confirm what the server expects:
+
+```bash
+grep WEBHOOK_SECRET /opt/TZHBYBIT/.env
+```
+
+Test the URL by hand with an empty body. A `400 expected a JSON body` means the token was accepted; a `401 unauthorized` means it was not. Neither can place an order:
+
+```bash
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' \
+  'https://YOUR_IP.sslip.io/webhook?token=YOUR_SECRET'
+```
+
+Also confirm the symbol is in the Trading pairs list, and that Trading is enabled. Both rejections are recorded as `failed` trades with the reason shown in the dashboard.
 
 ### Alerts arrive but no orders appear
 
