@@ -272,11 +272,25 @@ apt update && apt install -y caddy
 `sslip.io` resolves `YOUR_IP.sslip.io` to `YOUR_IP`, which is enough for Let's Encrypt to issue a certificate without owning a domain:
 
 ```bash
-echo 'YOUR_IP.sslip.io {
+cat > /etc/caddy/Caddyfile << 'EOF'
+# Browsers that visit the bare IP get sent to the hostname that has a
+# certificate. Without this, Caddy's automatic HTTPS redirects the IP to
+# https://YOUR_IP, which no certificate can cover, and the browser reports
+# ERR_SSL_PROTOCOL_ERROR. The explicit http:// scheme stops Caddy from
+# attempting to issue a certificate for the IP.
+http://YOUR_IP {
+    redir https://YOUR_IP.sslip.io{uri} permanent
+}
+
+YOUR_IP.sslip.io {
     reverse_proxy localhost:10000
-}' > /etc/caddy/Caddyfile
+}
+EOF
+caddy validate --config /etc/caddy/Caddyfile
 systemctl restart caddy
 ```
+
+Always reach the bot through `https://YOUR_IP.sslip.io`, never `https://YOUR_IP`. Certificate authorities do not issue certificates for bare IP addresses, which is the whole reason the `sslip.io` hostname is used.
 
 ### 6. Firewall
 
@@ -351,6 +365,39 @@ docker compose cp bot:/data/backup.db ./trades-backup.db
 
 docker compose exec bot python -c "import db; print(db.get_settings())"
 ```
+
+## Troubleshooting
+
+### Browser shows ERR_SSL_PROTOCOL_ERROR
+
+You are visiting `https://YOUR_IP`. No certificate authority issues certificates for bare IP addresses, so the handshake cannot succeed. Use `https://YOUR_IP.sslip.io` instead. The Caddyfile above redirects the bare IP to the hostname so this fails gracefully.
+
+### 502 Bad Gateway from the hostname
+
+Caddy is running and TLS is working, but nothing is listening on `localhost:10000`. Diagnose on the droplet:
+
+```bash
+cd /opt/TZHBYBIT
+docker compose ps                  # is the container up, or restarting?
+docker compose logs --tail 50      # why did it exit?
+grep -E '^PORT' .env               # must be PORT=10000
+ss -lntp | grep 10000              # is anything bound?
+curl -s localhost:10000/health     # does the app answer locally?
+```
+
+Most common causes:
+
+- **`PORT` missing from `.env`.** The compose file falls back to `5001`, so the container publishes on `127.0.0.1:5001` while Caddy proxies `10000`. Set `PORT=10000` and re-run `docker compose up -d --build`.
+- **Container never started.** Check `docker compose logs`. A React build killed by the OOM reaper on a 1 GB droplet means the swap step was skipped.
+- **Container is restarting in a loop.** Usually a bad `.env` value; the logs name the offending variable.
+
+### /health says `webhook_authenticated: false`
+
+`WEBHOOK_SECRET` is empty or was not read from `.env`. Until it is set, `/webhook` will act on any well-formed request that reaches it.
+
+### Alerts arrive but no orders appear
+
+Check `docker compose logs` for the rejection reason. Signals are refused when trading is disabled in settings, when the bracket geometry is wrong for the side, when an opposite-direction trade on that symbol is still active, when the per-symbol concurrency cap is reached, or when free margin is insufficient. Every rejection is stored as a `failed` trade with the reason visible in the dashboard.
 
 ## Going live checklist
 
