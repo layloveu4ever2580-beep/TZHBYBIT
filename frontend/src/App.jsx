@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import ProfitAndStop from './ProfitAndStop.jsx'
 import TradingPairs from './TradingPairs.jsx'
 
 const REFRESH_MS = 5_000
@@ -122,6 +121,7 @@ export default function App() {
   const [symbols, setSymbols] = useState([])
   const [defaultLeverage, setDefaultLeverage] = useState(10)
   const [health, setHealth] = useState(null)
+  const [targetProfit, setTargetProfit] = useState('')
   const [filter, setFilter] = useState('all')
   // Action failures stay until dismissed. Poll failures live separately so the
   // background refresh can never wipe out the reason an action failed.
@@ -149,6 +149,10 @@ export default function App() {
       setSymbols(symbolData.symbols || [])
       setDefaultLeverage(symbolData.default_leverage ?? 10)
       setHealth(healthData)
+      // Seed the input once; never overwrite what the user is typing.
+      setTargetProfit((current) =>
+        current === '' ? String(settingsData.target_profit ?? '') : current,
+      )
       setConnError(null)
     } catch (err) {
       setConnError(err.message)
@@ -280,29 +284,29 @@ export default function App() {
       )}
 
       <section className="grid">
-        <div className="card stat pink">
+        <div className="card stat yellow">
           <div className="label">Net PnL</div>
           <div className="value">
             <Pnl value={netPnl} />
           </div>
         </div>
-        <div className="card stat blue">
+        <div className="card stat green">
           <div className="label">Realized</div>
           <div className="value">
             <Pnl value={stats?.realized_pnl} />
           </div>
         </div>
-        <div className="card stat purple">
+        <div className="card stat blue">
           <div className="label">Unrealized</div>
           <div className="value">
             <Pnl value={stats?.unrealized_pnl} />
           </div>
         </div>
-        <div className="card stat yellow">
+        <div className="card stat purple">
           <div className="label">Resting / Open</div>
           <div className="value">{stats ? `${stats.pending} / ${stats.open}` : '—'}</div>
         </div>
-        <div className="card stat pink">
+        <div className="card stat yellow">
           <div className="label">Win rate</div>
           <div className="value">
             {stats?.win_rate === null || stats?.win_rate === undefined
@@ -310,7 +314,7 @@ export default function App() {
               : `${stats.win_rate}%`}
           </div>
         </div>
-        <div className="card stat blue">
+        <div className="card stat green">
           <div className="label">Cancelled / Failed</div>
           <div className="value">
             {stats ? `${stats.cancelled} / ${stats.failed}` : '—'}
@@ -318,15 +322,36 @@ export default function App() {
         </div>
       </section>
 
-      {settings && (
-        <ProfitAndStop
-          settings={settings}
-          symbols={symbols}
-          api={api}
-          onSave={saveSettings}
-          onError={setError}
-        />
-      )}
+      <section className="card panel">
+        <h2>🌸 Take profit</h2>
+        <p className="hint">
+          Sets position size for every trade placed afterwards: quantity = take profit ÷
+          distance from the entry to the TP price. The take profit and stop loss prices
+          themselves come from TradingView.
+        </p>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="target-profit">Take profit per trade (USDT)</label>
+            <input
+              id="target-profit"
+              type="number"
+              min="0.01"
+              step="0.01"
+              value={targetProfit}
+              onChange={(e) => setTargetProfit(e.target.value)}
+            />
+          </div>
+          <div className="field">
+            <button
+              className="primary"
+              onClick={() => saveSettings({ target_profit: Number(targetProfit) })}
+              disabled={!(Number(targetProfit) > 0)}
+            >
+              Save take profit
+            </button>
+          </div>
+        </div>
+      </section>
 
       <TradingPairs
         symbols={symbols}

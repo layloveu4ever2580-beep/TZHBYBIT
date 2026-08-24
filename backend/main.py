@@ -382,47 +382,7 @@ def remove_symbol(symbol: str):
     return jsonify({"ok": True, "removed": row["symbol"]})
 
 
-@app.post("/api/preview-stop-loss")
-def preview_stop_loss():
-    """Show where the stop would land for a hypothetical trade, before it exists."""
-    body = read_payload()
-    try:
-        symbol = ex.normalize_symbol(str(body.get("symbol", "")))
-        side = str(body.get("side", "Buy")).capitalize()
-        tp_pct = Decimal(str(body.get("tp_distance_pct", "1")))
-    except (InvalidOperation, TypeError):
-        return jsonify({"error": "invalid preview parameters"}), 400
-    if not symbol or side not in ("Buy", "Sell") or tp_pct <= 0:
-        return jsonify({"error": "symbol, side and tp_distance_pct are required"}), 400
 
-    settings = db.get_settings()
-    info = ex.instrument(symbol)
-    entry = ex.last_price(symbol)
-    distance = entry * tp_pct / Decimal(100)
-    tp = entry + distance if side == "Buy" else entry - distance
-
-    qty, sizing = ex.size_position(
-        symbol, entry, tp, Decimal(str(settings["target_profit"]))
-    )
-    sl, note = executor.auto_stop_loss(
-        side, entry, tp, qty, settings, info["tick_size"]
-    )
-    leverage = db.resolve_leverage(symbol)
-    loss = float(qty * abs(entry - sl)) if sl else None
-
-    return jsonify({
-        "symbol": symbol,
-        "side": side,
-        "entry": float(entry),
-        "tp": float(tp),
-        "sl": float(sl) if sl else None,
-        "sl_source": note,
-        "qty": float(qty),
-        "leverage": leverage,
-        "margin": float(qty * entry / Decimal(leverage)),
-        "expected_profit": float(sizing["expected_profit"]),
-        "expected_loss": loss,
-    })
 
 
 @app.post("/api/settings")
@@ -450,24 +410,6 @@ def write_settings():
                          "conditional stop orders per symbol)",
             }), 400
         updates["max_concurrent_per_symbol"] = value
-
-    if "sl_mode" in body:
-        mode = str(body["sl_mode"])
-        if mode not in ("webhook", "risk_reward", "fixed_loss"):
-            return jsonify({
-                "error": "sl_mode must be webhook, risk_reward or fixed_loss",
-            }), 400
-        updates["sl_mode"] = mode
-
-    for key, low, high in (("risk_reward", 0.1, 100.0), ("max_loss", 0.01, 100000.0)):
-        if key in body:
-            try:
-                value = float(body[key])
-            except (TypeError, ValueError):
-                return jsonify({"error": f"{key} must be a number"}), 400
-            if not low <= value <= high:
-                return jsonify({"error": f"{key} must be between {low} and {high}"}), 400
-            updates[key] = value
 
     for flag in ("trading_enabled", "allow_opposite_direction"):
         if flag in body:

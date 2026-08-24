@@ -84,13 +84,6 @@ DEFAULT_SETTINGS = {
     "trading_enabled": "true",
     "max_concurrent_per_symbol": str(MAX_CONCURRENT_PER_SYMBOL),
     "allow_opposite_direction": "false",
-    # How the stop loss price is decided:
-    #   webhook      use the sl the Pine script sends (backtest parity)
-    #   risk_reward   derive it so expected profit / loss == risk_reward
-    #   fixed_loss    derive it so a stop costs exactly max_loss
-    "sl_mode": "webhook",
-    "risk_reward": "2.0",
-    "max_loss": "5.0",
 }
 
 
@@ -147,9 +140,6 @@ def get_settings() -> dict[str, Any]:
             raw.get("max_concurrent_per_symbol", MAX_CONCURRENT_PER_SYMBOL)
         ),
         "allow_opposite_direction": raw.get("allow_opposite_direction") == "true",
-        "sl_mode": raw.get("sl_mode", "webhook"),
-        "risk_reward": float(raw.get("risk_reward", 2.0)),
-        "max_loss": float(raw.get("max_loss", 5.0)),
         "default_leverage": DEFAULT_LEVERAGE,
     }
 

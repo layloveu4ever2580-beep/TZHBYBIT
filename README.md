@@ -11,7 +11,6 @@ A trading bot that receives webhook signals from TradingView, automatically calc
 - Executor pool for parallel execution across symbols, serialised per symbol
 - Monitor loop for fill detection, sibling cancellation, reconciliation and exit-leg repair
 - Trading pairs managed from the dashboard, each with its own leverage, validated as USDT perpetuals
-- Stop loss derived from the take profit amount, by reward:risk ratio or a fixed loss per trade
 - Pastel dashboard theme with day and night modes
 - Superseded resting entries cancelled when a new same-direction signal arrives
 - Margin reservation so resting entries cannot oversubscribe the account
@@ -53,9 +52,8 @@ Position size comes from the target profit and the limit entry price: `qty = tar
 │   └── leverage_config.py  Per-symbol leverage settings
 ├── frontend/               React + Vite dashboard (built into backend/dist)
 │   └── src/
-│       ├── App.jsx           Dashboard shell, stats and trade table
+│       ├── App.jsx           Dashboard shell, take profit, stats, trade table
 │       ├── TradingPairs.jsx  Add pairs and set per-symbol leverage
-│       ├── ProfitAndStop.jsx Take profit amount and stop loss mode
 │       └── index.css         Pastel theme, day and night
 ├── pinescript/             TradingView Pine Script strategy
 │   └── 4ema_fib_strategy.pine
@@ -190,9 +188,8 @@ Pine's `alert()` can only send a body, so authenticate through the URL: `https:/
 | POST | `/api/symbols` | Add a pair with its leverage |
 | PATCH | `/api/symbols/:symbol` | Change leverage, or pause/resume the pair |
 | DELETE | `/api/symbols/:symbol` | Remove a pair (blocked while it has active trades) |
-| POST | `/api/preview-stop-loss` | Show the derived stop for a hypothetical trade |
 
-Settings: `target_profit`, `trading_enabled`, `max_concurrent_per_symbol`, `allow_opposite_direction`, `sl_mode`, `risk_reward`, `max_loss`.
+Settings: `target_profit`, `trading_enabled`, `max_concurrent_per_symbol`, `allow_opposite_direction`.
 
 ## Trading pairs and leverage
 
@@ -205,21 +202,17 @@ Pairs are managed from the dashboard, not from a file. Each pair stores its own 
 
 `backend/leverage_config.py` now only seeds the list on first run and supplies the fallback default, so an existing deployment keeps trading what it already knew about.
 
-## Take profit and stop loss
+## Take profit
 
-The take profit amount drives position size: `qty = target_profit / |tp - limit|`. The stop loss price has three sources, selected in the dashboard:
+The take profit amount is the one money-management dial, and it sets position size:
 
-| Mode | Behaviour |
-|---|---|
-| `webhook` | Use the `sl` the Pine script sends. Keeps backtest parity. Default. |
-| `risk_reward` | Derive the stop so expected profit ÷ loss equals the configured ratio. |
-| `fixed_loss` | Derive the stop so a stopped-out trade costs exactly the configured amount. |
+```
+qty = target_profit / |tp - limit|
+```
 
-Both automatic modes work from the quantity actually being traded, so lot-step rounding cannot distort the result. A 1:2 ratio on a $10 target gives a stop that costs $5; `fixed_loss` of $3 costs $3. The derived stop is validated to sit on the losing side of the entry and at least two ticks away; if it cannot, the webhook's stop is kept instead.
+rounded down to the lot step, then raised to the exchange minimum quantity or notional if needed. Changing it affects trades placed **afterwards**; trades already resting or open keep the size they were given.
 
-Changing the mode affects trades placed **afterwards**. Trades already resting or open keep the stop they were given.
-
-Overriding the webhook stop moves risk away from the Fib level the strategy chose, so live results will drift from the backtest. `webhook` is the default for that reason. `POST /api/preview-stop-loss` (the Preview button) shows where a stop would land at live prices without ordering anything.
+The take profit and stop loss **prices** come from the Pine script's Fib levels and are used as sent, which keeps the bot's risk identical to the backtest.
 
 ## Deployment (DigitalOcean Droplet)
 

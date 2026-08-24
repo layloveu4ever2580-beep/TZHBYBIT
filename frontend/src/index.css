@@ -3,10 +3,9 @@
 /* Sanrio-ish pastel palette. Text colours stay deep enough to keep contrast
    readable; the pastels carry surfaces, accents and badges. */
 :root {
-  --bg: #fff5f9;
-  --bg-accent: radial-gradient(circle at 12% 8%, #ffe3f0 0%, transparent 45%),
-    radial-gradient(circle at 88% 4%, #e3f2ff 0%, transparent 40%),
-    radial-gradient(circle at 70% 96%, #f1e6ff 0%, transparent 45%);
+  --bg: #ffe8f0;
+  --header: #e4002b;
+  --header-text: #ffffff;
   --surface: #ffffff;
   --surface-alt: #fff8fb;
   --border: #ffd9e8;
@@ -32,8 +31,10 @@
   --yellow-deep: #a97c1a;
   --mint: #9fe0c4;
 
-  --gain: #0b7d5f;
+  --gain: #0a6f55;
   --loss: #c92a55;
+  /* Labels sit on the pastel stat fills, which are darker than white. */
+  --stat-label: #6a5a66;
 
   --radius: 20px;
   --radius-sm: 12px;
@@ -43,9 +44,8 @@
 
 [data-theme='dark'] {
   --bg: #2a2333;
-  --bg-accent: radial-gradient(circle at 12% 8%, #43324a 0%, transparent 45%),
-    radial-gradient(circle at 88% 4%, #2f3f56 0%, transparent 40%),
-    radial-gradient(circle at 70% 96%, #3b3157 0%, transparent 45%);
+  --header: #c40024;
+  --header-text: #ffffff;
   --surface: #362d43;
   --surface-alt: #3f3550;
   --border: #4e4160;
@@ -65,6 +65,7 @@
 
   --gain: #5fd8ac;
   --loss: #ff8fa8;
+  --stat-label: #cdbcd6;
 
   /* On dark fills the pastels themselves already carry enough contrast. */
   --on-blue: #9bdbf5;
@@ -83,9 +84,7 @@
 
 body {
   margin: 0;
-  background-color: var(--bg);
-  background-image: var(--bg-accent);
-  background-attachment: fixed;
+  background: var(--bg);
   color: var(--text);
   font-family: Quicksand, ui-rounded, 'Segoe UI', system-ui, sans-serif;
   font-size: 14px;
@@ -110,26 +109,24 @@ body {
   margin-bottom: 22px;
   padding: 18px 22px;
   border-radius: var(--radius);
-  background: linear-gradient(120deg, #ffe4ef 0%, #e8f4ff 50%, #f3e8ff 100%);
-  border: 2px solid var(--border-soft);
+  background: var(--header);
+  border: 2px solid var(--header);
   box-shadow: var(--shadow);
-}
-
-[data-theme='dark'] .topbar {
-  background: linear-gradient(120deg, #46334f 0%, #2f4058 50%, #40355c 100%);
 }
 
 .topbar h1 {
   font-size: 20px;
   font-weight: 700;
   margin: 0;
+  color: var(--header-text);
 }
 
 .topbar .sub {
-  color: var(--muted);
+  color: var(--header-text);
   font-size: 12px;
   font-weight: 600;
   margin-top: 4px;
+  opacity: 0.95;
 }
 
 .actions {
@@ -189,15 +186,16 @@ button:disabled {
   cursor: not-allowed;
 }
 
-/* Deep enough that white label text clears 4.5:1 across the whole gradient. */
+/* Flat fill, deep enough that white label text clears 4.5:1. */
 button.primary {
-  background: linear-gradient(120deg, #c42a68, #9f4498);
-  border-color: transparent;
+  background: #c42a68;
+  border-color: #c42a68;
   color: #fff;
 }
 
 [data-theme='dark'] button.primary {
-  background: linear-gradient(120deg, #a3568c, #7b52bd);
+  background: #a3568c;
+  border-color: #a3568c;
   color: #fff;
 }
 
@@ -267,38 +265,43 @@ button:focus-visible {
   margin-bottom: 20px;
 }
 
-.stat.pink {
-  background: #fff0f6;
-  border-color: var(--pink);
+/* Flat pastel fills: yellow, green, blue, purple. */
+.stat.yellow {
+  background: #fff6c9;
+  border-color: #ffe27a;
+}
+.stat.green {
+  background: #d9f6e4;
+  border-color: #9fe0c4;
 }
 .stat.blue {
-  background: #eef8ff;
-  border-color: var(--blue);
+  background: #d8eefb;
+  border-color: #96d7f2;
 }
 .stat.purple {
-  background: #f5eeff;
-  border-color: var(--purple);
-}
-.stat.yellow {
-  background: #fffaea;
-  border-color: var(--yellow);
+  background: #e8ddfa;
+  border-color: #c3a9ea;
 }
 
-[data-theme='dark'] .stat.pink {
-  background: #45314a;
+[data-theme='dark'] .stat.yellow {
+  background: #453f2e;
+  border-color: #7a6c3f;
+}
+[data-theme='dark'] .stat.green {
+  background: #2c4740;
+  border-color: #487a63;
 }
 [data-theme='dark'] .stat.blue {
   background: #2c3d52;
+  border-color: #476d8c;
 }
 [data-theme='dark'] .stat.purple {
   background: #3b3157;
-}
-[data-theme='dark'] .stat.yellow {
-  background: #453f2e;
+  border-color: #64528c;
 }
 
 .stat .label {
-  color: var(--muted);
+  color: var(--stat-label);
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
