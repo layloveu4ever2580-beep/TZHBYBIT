@@ -290,7 +290,7 @@ export default function App() {
             <Pnl value={netPnl} />
           </div>
         </div>
-        <div className="card stat green">
+        <div className="card stat hotpink">
           <div className="label">Realized</div>
           <div className="value">
             <Pnl value={stats?.realized_pnl} />
@@ -306,7 +306,7 @@ export default function App() {
           <div className="label">Resting / Open</div>
           <div className="value">{stats ? `${stats.pending} / ${stats.open}` : '—'}</div>
         </div>
-        <div className="card stat yellow">
+        <div className="card stat green">
           <div className="label">Win rate</div>
           <div className="value">
             {stats?.win_rate === null || stats?.win_rate === undefined
@@ -314,7 +314,7 @@ export default function App() {
               : `${stats.win_rate}%`}
           </div>
         </div>
-        <div className="card stat green">
+        <div className="card stat orange">
           <div className="label">Cancelled / Failed</div>
           <div className="value">
             {stats ? `${stats.cancelled} / ${stats.failed}` : '—'}

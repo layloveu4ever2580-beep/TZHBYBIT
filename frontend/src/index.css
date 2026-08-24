@@ -10,8 +10,8 @@
   --surface-alt: #fff8fb;
   --border: #ffd9e8;
   --border-soft: #ffe9f2;
-  --text: #56454f;
-  --muted: #7d6a78;
+  --text: #16121a;
+  --muted: #2e2833;
 
   /* Deeper tones for small text on pastel fills, so 11px badge labels and
      12px hints stay above a 4.5:1 contrast ratio. */
@@ -33,8 +33,7 @@
 
   --gain: #0a6f55;
   --loss: #c92a55;
-  /* Labels sit on the pastel stat fills, which are darker than white. */
-  --stat-label: #6a5a66;
+  --stat-label: #1f1a24;
 
   --radius: 20px;
   --radius-sm: 12px;
@@ -88,7 +87,7 @@ body {
   color: var(--text);
   font-family: Quicksand, ui-rounded, 'Segoe UI', system-ui, sans-serif;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -155,8 +154,8 @@ body {
 
 .panel .hint {
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 700;
   line-height: 1.5;
   margin: 0 0 14px;
 }
@@ -230,8 +229,8 @@ button:focus-visible {
 
 .field label {
   display: block;
-  color: var(--muted);
-  font-size: 12px;
+  color: var(--text);
+  font-size: 12.5px;
   font-weight: 700;
   margin-bottom: 6px;
 }
@@ -265,14 +264,14 @@ button:focus-visible {
   margin-bottom: 20px;
 }
 
-/* Flat pastel fills: yellow, green, blue, purple. */
+/* Flat fills, one per metric. */
 .stat.yellow {
   background: #fff6c9;
   border-color: #ffe27a;
 }
 .stat.green {
   background: #d9f6e4;
-  border-color: #9fe0c4;
+  border-color: #6fd3a3;
 }
 .stat.blue {
   background: #d8eefb;
@@ -281,6 +280,14 @@ button:focus-visible {
 .stat.purple {
   background: #e8ddfa;
   border-color: #c3a9ea;
+}
+.stat.hotpink {
+  background: #ffd3e7;
+  border-color: #ff4fa3;
+}
+.stat.orange {
+  background: #ffe3c6;
+  border-color: #ff9a3d;
 }
 
 [data-theme='dark'] .stat.yellow {
@@ -298,6 +305,14 @@ button:focus-visible {
 [data-theme='dark'] .stat.purple {
   background: #3b3157;
   border-color: #64528c;
+}
+[data-theme='dark'] .stat.hotpink {
+  background: #4d2340;
+  border-color: #a33c78;
+}
+[data-theme='dark'] .stat.orange {
+  background: #4a3524;
+  border-color: #a36a33;
 }
 
 .stat .label {
