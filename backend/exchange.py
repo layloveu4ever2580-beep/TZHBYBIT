@@ -107,6 +107,9 @@ def instrument(symbol: str) -> dict[str, Any]:
     price_filter = raw.get("priceFilter", {})
     info = {
         "symbol": raw["symbol"],
+        "contract_type": raw.get("contractType", ""),
+        "settle_coin": raw.get("settleCoin", ""),
+        "trading_status": raw.get("status", ""),
         "qty_step": Decimal(str(lot.get("qtyStep", "0.001"))),
         "min_qty": Decimal(str(lot.get("minOrderQty", "0"))),
         "max_qty": Decimal(str(lot.get("maxOrderQty", "0") or "0")),

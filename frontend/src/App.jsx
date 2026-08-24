@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import ProfitAndStop from './ProfitAndStop.jsx'
+import TradingPairs from './TradingPairs.jsx'
 
 const REFRESH_MS = 5_000
-
 const STATUSES = ['queued', 'pending', 'open', 'closed', 'cancelled', 'failed']
 
 async function api(path, options = {}) {
@@ -65,6 +66,7 @@ function TargetProfitCell({ trade, onSave }) {
       <div className="tp-edit">
         <span>{money(trade.target_profit)}</span>
         <button
+          className="tiny"
           onClick={() => {
             setValue(trade.target_profit ?? '')
             setEditing(true)
@@ -98,10 +100,10 @@ function TargetProfitCell({ trade, onSave }) {
         onChange={(e) => setValue(e.target.value)}
         aria-label="Target profit in USDT"
       />
-      <button className="primary" onClick={save} disabled={busy || !(Number(value) > 0)}>
+      <button className="primary tiny" onClick={save} disabled={busy || !(Number(value) > 0)}>
         Save
       </button>
-      <button onClick={() => setEditing(false)} disabled={busy}>
+      <button className="tiny" onClick={() => setEditing(false)} disabled={busy}>
         Cancel
       </button>
     </div>
@@ -117,10 +119,14 @@ export default function App() {
   const [trades, setTrades] = useState([])
   const [stats, setStats] = useState(null)
   const [settings, setSettings] = useState(null)
+  const [symbols, setSymbols] = useState([])
+  const [defaultLeverage, setDefaultLeverage] = useState(10)
   const [health, setHealth] = useState(null)
-  const [targetProfitInput, setTargetProfitInput] = useState('')
   const [filter, setFilter] = useState('all')
+  // Action failures stay until dismissed. Poll failures live separately so the
+  // background refresh can never wipe out the reason an action failed.
   const [error, setError] = useState(null)
+  const [connError, setConnError] = useState(null)
   const [notice, setNotice] = useState(null)
   const [syncing, setSyncing] = useState(false)
 
@@ -131,21 +137,21 @@ export default function App() {
 
   const load = useCallback(async () => {
     try {
-      const [tradeData, settingsData, healthData] = await Promise.all([
+      const [tradeData, settingsData, symbolData, healthData] = await Promise.all([
         api('/api/trades'),
         api('/api/settings'),
+        api('/api/symbols'),
         api('/health'),
       ])
       setTrades(tradeData.trades || [])
       setStats(tradeData.stats || null)
       setSettings(settingsData)
+      setSymbols(symbolData.symbols || [])
+      setDefaultLeverage(symbolData.default_leverage ?? 10)
       setHealth(healthData)
-      setTargetProfitInput((current) =>
-        current === '' ? String(settingsData.target_profit ?? '') : current,
-      )
-      setError(null)
+      setConnError(null)
     } catch (err) {
-      setError(err.message)
+      setConnError(err.message)
     }
   }, [])
 
@@ -157,15 +163,20 @@ export default function App() {
 
   const saveSettings = async (updates) => {
     try {
-      setSettings(await api('/api/settings', {
-        method: 'POST',
-        body: JSON.stringify(updates),
-      }))
-      setNotice('Settings saved')
+      setSettings(
+        await api('/api/settings', { method: 'POST', body: JSON.stringify(updates) }),
+      )
+      setNotice('Saved')
       setError(null)
     } catch (err) {
       setError(err.message)
     }
+  }
+
+  const afterPairChange = async (message) => {
+    setNotice(message)
+    setError(null)
+    await load()
   }
 
   const sync = async () => {
@@ -213,7 +224,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div>
-          <h1>Bybit Money Management Bot</h1>
+          <h1>🌸 Bybit Money Management Bot ✨</h1>
           <div className="sub">
             {health
               ? `${health.testnet ? 'Testnet' : 'Mainnet'} · API ${
@@ -233,7 +244,7 @@ export default function App() {
             onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
             aria-label="Toggle colour theme"
           >
-            {theme === 'dark' ? 'Light' : 'Dark'}
+            {theme === 'dark' ? '☀️ Day' : '🌙 Night'}
           </button>
         </div>
       </header>
@@ -241,44 +252,57 @@ export default function App() {
       {health && !health.webhook_authenticated && (
         <div className="banner">
           WEBHOOK_SECRET is not set — anyone who can reach <code>/webhook</code> can open
-          live positions. Set it in <code>backend/.env</code>.
+          live positions.
         </div>
       )}
       {missingLegs.length > 0 && (
         <div className="banner error">
-          {missingLegs.length} open trade(s) are missing a TP or SL order (ids{' '}
+          {missingLegs.length} open trade(s) missing a TP or SL order (ids{' '}
           {missingLegs.map((t) => t.id).join(', ')}). The monitor retries every pass.
         </div>
       )}
-      {error && <div className="banner error">{error}</div>}
-      {notice && !error && <div className="banner">{notice}</div>}
+      {connError && <div className="banner error">Connection: {connError}</div>}
+      {error && (
+        <div className="banner error dismissible">
+          <span>{error}</span>
+          <button className="tiny" onClick={() => setError(null)} aria-label="Dismiss error">
+            ✕
+          </button>
+        </div>
+      )}
+      {notice && !error && (
+        <div className="banner ok dismissible">
+          <span>{notice}</span>
+          <button className="tiny" onClick={() => setNotice(null)} aria-label="Dismiss message">
+            ✕
+          </button>
+        </div>
+      )}
 
       <section className="grid">
-        <div className="card stat">
+        <div className="card stat pink">
           <div className="label">Net PnL</div>
           <div className="value">
             <Pnl value={netPnl} />
           </div>
         </div>
-        <div className="card stat">
+        <div className="card stat blue">
           <div className="label">Realized</div>
           <div className="value">
             <Pnl value={stats?.realized_pnl} />
           </div>
         </div>
-        <div className="card stat">
+        <div className="card stat purple">
           <div className="label">Unrealized</div>
           <div className="value">
             <Pnl value={stats?.unrealized_pnl} />
           </div>
         </div>
-        <div className="card stat">
+        <div className="card stat yellow">
           <div className="label">Resting / Open</div>
-          <div className="value">
-            {stats ? `${stats.pending} / ${stats.open}` : '—'}
-          </div>
+          <div className="value">{stats ? `${stats.pending} / ${stats.open}` : '—'}</div>
         </div>
-        <div className="card stat">
+        <div className="card stat pink">
           <div className="label">Win rate</div>
           <div className="value">
             {stats?.win_rate === null || stats?.win_rate === undefined
@@ -286,7 +310,7 @@ export default function App() {
               : `${stats.win_rate}%`}
           </div>
         </div>
-        <div className="card stat">
+        <div className="card stat blue">
           <div className="label">Cancelled / Failed</div>
           <div className="value">
             {stats ? `${stats.cancelled} / ${stats.failed}` : '—'}
@@ -294,19 +318,38 @@ export default function App() {
         </div>
       </section>
 
+      {settings && (
+        <ProfitAndStop
+          settings={settings}
+          symbols={symbols}
+          api={api}
+          onSave={saveSettings}
+          onError={setError}
+        />
+      )}
+
+      <TradingPairs
+        symbols={symbols}
+        defaultLeverage={defaultLeverage}
+        api={api}
+        onChange={afterPairChange}
+        onError={setError}
+      />
+
       <section className="card panel">
-        <h2>Settings</h2>
-        <div className="settings-row">
+        <h2>💜 Bot controls</h2>
+        <div className="field-row">
           <div className="field">
-            <label htmlFor="target-profit">Target profit per trade (USDT)</label>
-            <input
-              id="target-profit"
-              type="number"
-              min="0.01"
-              step="0.01"
-              value={targetProfitInput}
-              onChange={(e) => setTargetProfitInput(e.target.value)}
-            />
+            <label htmlFor="trading-enabled">Trading</label>
+            <div className="toggle">
+              <input
+                id="trading-enabled"
+                type="checkbox"
+                checked={Boolean(settings?.trading_enabled)}
+                onChange={(e) => saveSettings({ trading_enabled: e.target.checked })}
+              />
+              <span>{settings?.trading_enabled ? 'Enabled' : 'Paused'}</span>
+            </div>
           </div>
           <div className="field">
             <label htmlFor="max-concurrent">Max open trades per symbol</label>
@@ -323,19 +366,7 @@ export default function App() {
             />
           </div>
           <div className="field">
-            <label htmlFor="trading-enabled">Trading</label>
-            <div className="toggle">
-              <input
-                id="trading-enabled"
-                type="checkbox"
-                checked={Boolean(settings?.trading_enabled)}
-                onChange={(e) => saveSettings({ trading_enabled: e.target.checked })}
-              />
-              <span>{settings?.trading_enabled ? 'Enabled' : 'Disabled'}</span>
-            </div>
-          </div>
-          <div className="field">
-            <label htmlFor="status-filter">Filter</label>
+            <label htmlFor="status-filter">Filter trades</label>
             <select
               id="status-filter"
               value={filter}
@@ -349,20 +380,11 @@ export default function App() {
               ))}
             </select>
           </div>
-          <div className="field">
-            <button
-              className="primary"
-              onClick={() => saveSettings({ target_profit: Number(targetProfitInput) })}
-              disabled={!(Number(targetProfitInput) > 0)}
-            >
-              Save target profit
-            </button>
-          </div>
         </div>
       </section>
 
       <section className="card panel">
-        <h2>Trades ({visible.length})</h2>
+        <h2>🩵 Trades ({visible.length})</h2>
         <div className="table-wrap">
           <table>
             <thead>
@@ -391,7 +413,9 @@ export default function App() {
                   <td className="num">{trade.id}</td>
                   <td className="muted">{trade.signal_id || '—'}</td>
                   <td>{localTime(trade.created_at)}</td>
-                  <td>{trade.symbol}</td>
+                  <td>
+                    <strong>{trade.symbol}</strong>
+                  </td>
                   <td>
                     <span className={`badge ${trade.side.toLowerCase()}`}>
                       {trade.side}
@@ -403,8 +427,8 @@ export default function App() {
                   <td className="num">{price(trade.filled_qty ?? trade.qty)}</td>
                   <td className="num">{price(trade.limit_price)}</td>
                   <td className="num">{price(trade.entry_price)}</td>
-                  <td className="num">{price(trade.tp_price)}</td>
-                  <td className="num">{price(trade.sl_price)}</td>
+                  <td className="num pos">{price(trade.tp_price)}</td>
+                  <td className="num neg">{price(trade.sl_price)}</td>
                   <td className="num">{trade.leverage ? `${trade.leverage}x` : '—'}</td>
                   <td>
                     <ExitLegs trade={trade} />
@@ -430,7 +454,7 @@ export default function App() {
           </table>
         </div>
         {visible.length === 0 && (
-          <div className="empty">No trades yet. Waiting for TradingView webhooks.</div>
+          <div className="empty">No trades yet. Waiting for TradingView webhooks 💗</div>
         )}
       </section>
     </div>

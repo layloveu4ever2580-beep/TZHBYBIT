@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config import DB_PATH, DEFAULT_TARGET_PROFIT, MAX_CONCURRENT_PER_SYMBOL
-from leverage_config import DEFAULT_LEVERAGE
+from leverage_config import DEFAULT_LEVERAGE, LEVERAGE_CONFIG
 
 _lock = threading.Lock()
 
@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS symbols (
+    symbol       TEXT PRIMARY KEY,
+    leverage     INTEGER NOT NULL,
+    max_leverage INTEGER,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    added_at     TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -75,6 +84,13 @@ DEFAULT_SETTINGS = {
     "trading_enabled": "true",
     "max_concurrent_per_symbol": str(MAX_CONCURRENT_PER_SYMBOL),
     "allow_opposite_direction": "false",
+    # How the stop loss price is decided:
+    #   webhook      use the sl the Pine script sends (backtest parity)
+    #   risk_reward   derive it so expected profit / loss == risk_reward
+    #   fixed_loss    derive it so a stop costs exactly max_loss
+    "sl_mode": "webhook",
+    "risk_reward": "2.0",
+    "max_loss": "5.0",
 }
 
 
@@ -100,6 +116,16 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                 (key, value),
             )
+        # Seed the pair list from leverage_config.py on first run so an existing
+        # deployment keeps trading the symbols it already knew about.
+        stamp = now_iso()
+        for symbol, leverage in LEVERAGE_CONFIG.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO symbols "
+                "(symbol, leverage, enabled, added_at, updated_at) "
+                "VALUES (?, ?, 1, ?, ?)",
+                (symbol.upper(), int(leverage), stamp, stamp),
+            )
         conn.commit()
 
 
@@ -121,6 +147,9 @@ def get_settings() -> dict[str, Any]:
             raw.get("max_concurrent_per_symbol", MAX_CONCURRENT_PER_SYMBOL)
         ),
         "allow_opposite_direction": raw.get("allow_opposite_direction") == "true",
+        "sl_mode": raw.get("sl_mode", "webhook"),
+        "risk_reward": float(raw.get("risk_reward", 2.0)),
+        "max_loss": float(raw.get("max_loss", 5.0)),
         "default_leverage": DEFAULT_LEVERAGE,
     }
 
@@ -251,3 +280,62 @@ def requeue_orphans() -> list[int]:
     """After a restart, anything left 'queued' never reached an executor."""
     rows = _query("SELECT id FROM trades WHERE status = 'queued' ORDER BY id ASC")
     return [r["id"] for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Trading pairs
+# --------------------------------------------------------------------------- #
+
+def list_symbols() -> list[dict[str, Any]]:
+    return _query("SELECT * FROM symbols ORDER BY symbol ASC")
+
+
+def get_symbol(symbol: str) -> dict[str, Any] | None:
+    rows = _query("SELECT * FROM symbols WHERE symbol = ?", (symbol.upper(),))
+    return rows[0] if rows else None
+
+
+def upsert_symbol(
+    symbol: str, leverage: int, max_leverage: int | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    symbol = symbol.upper()
+    stamp = now_iso()
+    with _lock, closing(_connect()) as conn:
+        conn.execute(
+            "INSERT INTO symbols (symbol, leverage, max_leverage, enabled, "
+            "added_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(symbol) DO UPDATE SET "
+            "leverage = excluded.leverage, "
+            "max_leverage = excluded.max_leverage, "
+            "enabled = excluded.enabled, "
+            "updated_at = excluded.updated_at",
+            (symbol, int(leverage), max_leverage, 1 if enabled else 0, stamp, stamp),
+        )
+        conn.commit()
+    return get_symbol(symbol)  # type: ignore[return-value]
+
+
+def delete_symbol(symbol: str) -> bool:
+    with _lock, closing(_connect()) as conn:
+        cur = conn.execute("DELETE FROM symbols WHERE symbol = ?", (symbol.upper(),))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def resolve_leverage(symbol: str) -> int:
+    """Leverage for a symbol: the pair list wins, then leverage_config.py."""
+    row = get_symbol(symbol)
+    if row:
+        return int(row["leverage"])
+    return int(LEVERAGE_CONFIG.get(symbol.upper(), DEFAULT_LEVERAGE))
+
+
+def active_trade_count(symbol: str) -> int:
+    marks = ", ".join("?" for _ in ACTIVE_STATUSES)
+    rows = _query(
+        f"SELECT COUNT(*) AS n FROM trades WHERE symbol = ? "
+        f"AND status IN ({marks})",
+        (symbol.upper(), *ACTIVE_STATUSES),
+    )
+    return int(rows[0]["n"])

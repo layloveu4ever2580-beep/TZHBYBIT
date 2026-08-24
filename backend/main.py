@@ -43,7 +43,7 @@ from config import (
     WEBHOOK_SECRET,
     log,
 )
-from leverage_config import LEVERAGE_CONFIG
+from leverage_config import DEFAULT_LEVERAGE
 
 DIST_DIR = os.path.join(BASE_DIR, "dist")
 
@@ -283,9 +283,146 @@ def sync_trades():
 @app.get("/api/settings")
 def read_settings():
     settings = db.get_settings()
-    settings["leverage_config"] = LEVERAGE_CONFIG
     settings["testnet"] = TESTNET
     return jsonify(settings)
+
+
+# --------------------------------------------------------------------------- #
+# Trading pairs
+# --------------------------------------------------------------------------- #
+
+def validate_pair(raw_symbol: str, raw_leverage: Any) -> tuple[str, int, int]:
+    """Check the symbol is a USDT perpetual and clamp leverage to its maximum."""
+    symbol = ex.normalize_symbol(str(raw_symbol))
+    if not symbol:
+        raise ValueError("'symbol' is required")
+
+    try:
+        leverage = int(raw_leverage)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("'leverage' must be a whole number") from exc
+    if leverage < 1:
+        raise ValueError("'leverage' must be at least 1")
+
+    info = ex.instrument(symbol)  # raises BybitError for unknown symbols
+
+    if info["contract_type"] and info["contract_type"] != "LinearPerpetual":
+        raise ValueError(
+            f"{symbol} is a {info['contract_type']}, not a perpetual. This bot "
+            f"only trades USDT perpetual futures."
+        )
+    if info["settle_coin"] and info["settle_coin"] != ex.SETTLE_COIN:
+        raise ValueError(f"{symbol} settles in {info['settle_coin']}, not USDT")
+    if info["trading_status"] and info["trading_status"] != "Trading":
+        raise ValueError(f"{symbol} is not currently trading ({info['trading_status']})")
+
+    max_leverage = int(info["max_leverage"])
+    return symbol, min(leverage, max_leverage), max_leverage
+
+
+@app.get("/api/symbols")
+def read_symbols():
+    return jsonify({"symbols": db.list_symbols(), "default_leverage": DEFAULT_LEVERAGE})
+
+
+@app.post("/api/symbols")
+def add_symbol():
+    body = read_payload()
+    try:
+        symbol, leverage, max_leverage = validate_pair(
+            body.get("symbol", ""), body.get("leverage", DEFAULT_LEVERAGE)
+        )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    applied = ex.apply_leverage(symbol, leverage)
+    row = db.upsert_symbol(symbol, applied, max_leverage, enabled=True)
+    log.info("Pair %s added at %sx (max %sx)", symbol, applied, max_leverage)
+    return jsonify({
+        "ok": True,
+        "symbol": row,
+        "clamped": applied != int(body.get("leverage", applied)),
+    }), 201
+
+
+@app.patch("/api/symbols/<symbol>")
+def edit_symbol(symbol: str):
+    existing = db.get_symbol(symbol)
+    if not existing:
+        return jsonify({"error": "symbol is not in the pair list"}), 404
+
+    body = read_payload()
+    leverage = body.get("leverage", existing["leverage"])
+    try:
+        name, clamped, max_leverage = validate_pair(existing["symbol"], leverage)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    enabled = bool(body.get("enabled", existing["enabled"]))
+    applied = ex.apply_leverage(name, clamped) if enabled else clamped
+    row = db.upsert_symbol(name, applied, max_leverage, enabled=enabled)
+    return jsonify({"ok": True, "symbol": row})
+
+
+@app.delete("/api/symbols/<symbol>")
+def remove_symbol(symbol: str):
+    row = db.get_symbol(symbol)
+    if not row:
+        return jsonify({"error": "symbol is not in the pair list"}), 404
+
+    active = db.active_trade_count(row["symbol"])
+    if active:
+        return jsonify({
+            "error": f"{row['symbol']} has {active} active trade(s); disable it "
+                     f"instead so existing trades keep being managed",
+        }), 409
+
+    db.delete_symbol(row["symbol"])
+    log.info("Pair %s removed", row["symbol"])
+    return jsonify({"ok": True, "removed": row["symbol"]})
+
+
+@app.post("/api/preview-stop-loss")
+def preview_stop_loss():
+    """Show where the stop would land for a hypothetical trade, before it exists."""
+    body = read_payload()
+    try:
+        symbol = ex.normalize_symbol(str(body.get("symbol", "")))
+        side = str(body.get("side", "Buy")).capitalize()
+        tp_pct = Decimal(str(body.get("tp_distance_pct", "1")))
+    except (InvalidOperation, TypeError):
+        return jsonify({"error": "invalid preview parameters"}), 400
+    if not symbol or side not in ("Buy", "Sell") or tp_pct <= 0:
+        return jsonify({"error": "symbol, side and tp_distance_pct are required"}), 400
+
+    settings = db.get_settings()
+    info = ex.instrument(symbol)
+    entry = ex.last_price(symbol)
+    distance = entry * tp_pct / Decimal(100)
+    tp = entry + distance if side == "Buy" else entry - distance
+
+    qty, sizing = ex.size_position(
+        symbol, entry, tp, Decimal(str(settings["target_profit"]))
+    )
+    sl, note = executor.auto_stop_loss(
+        side, entry, tp, qty, settings, info["tick_size"]
+    )
+    leverage = db.resolve_leverage(symbol)
+    loss = float(qty * abs(entry - sl)) if sl else None
+
+    return jsonify({
+        "symbol": symbol,
+        "side": side,
+        "entry": float(entry),
+        "tp": float(tp),
+        "sl": float(sl) if sl else None,
+        "sl_source": note,
+        "qty": float(qty),
+        "leverage": leverage,
+        "margin": float(qty * entry / Decimal(leverage)),
+        "expected_profit": float(sizing["expected_profit"]),
+        "expected_loss": loss,
+    })
 
 
 @app.post("/api/settings")
@@ -313,6 +450,24 @@ def write_settings():
                          "conditional stop orders per symbol)",
             }), 400
         updates["max_concurrent_per_symbol"] = value
+
+    if "sl_mode" in body:
+        mode = str(body["sl_mode"])
+        if mode not in ("webhook", "risk_reward", "fixed_loss"):
+            return jsonify({
+                "error": "sl_mode must be webhook, risk_reward or fixed_loss",
+            }), 400
+        updates["sl_mode"] = mode
+
+    for key, low, high in (("risk_reward", 0.1, 100.0), ("max_loss", 0.01, 100000.0)):
+        if key in body:
+            try:
+                value = float(body[key])
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{key} must be a number"}), 400
+            if not low <= value <= high:
+                return jsonify({"error": f"{key} must be between {low} and {high}"}), 400
+            updates[key] = value
 
     for flag in ("trading_enabled", "allow_opposite_direction"):
         if flag in body:

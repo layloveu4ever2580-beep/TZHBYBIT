@@ -17,7 +17,6 @@ from typing import Any
 import db
 import exchange as ex
 from config import EXECUTOR_THREADS, MARGIN_UTILISATION, log
-from leverage_config import get_leverage
 
 _queue: "queue.Queue[int]" = queue.Queue()
 _symbol_locks: dict[str, threading.Lock] = collections.defaultdict(threading.Lock)
@@ -68,6 +67,47 @@ def _cancel_superseded(trade: dict[str, Any]) -> None:
         log.info("Trade %s superseded by trade %s", previous["id"], trade["id"])
 
 
+def auto_stop_loss(
+    side: str, entry: Decimal, tp: Decimal, qty: Decimal,
+    settings: dict[str, Any], tick: Decimal,
+) -> tuple[Decimal | None, str]:
+    """Derive the stop loss price from the take profit, per the SL mode.
+
+    ``risk_reward`` keeps expected profit / loss at the configured ratio using
+    the quantity actually being traded, so lot-step rounding cannot distort it.
+    ``fixed_loss`` makes a stop cost exactly the configured amount.
+    Returns ``(price, explanation)``; a ``None`` price means keep the webhook's.
+    """
+    mode = settings.get("sl_mode", "webhook")
+    if mode == "webhook" or qty <= 0:
+        return None, "from webhook"
+
+    expected_profit = qty * abs(tp - entry)
+    if mode == "risk_reward":
+        ratio = Decimal(str(settings.get("risk_reward") or 0))
+        if ratio <= 0:
+            return None, "from webhook (risk_reward not set)"
+        loss = expected_profit / ratio
+        note = f"risk_reward 1:{ratio} of {expected_profit:.2f}"
+    elif mode == "fixed_loss":
+        loss = Decimal(str(settings.get("max_loss") or 0))
+        note = f"fixed loss {loss}"
+    else:
+        return None, "from webhook (unknown sl_mode)"
+
+    if loss <= 0:
+        return None, "from webhook (loss target not set)"
+
+    distance = max(loss / qty, tick * 2)
+    price = entry - distance if side == "Buy" else entry + distance
+    price = ex.quantize(price, tick)
+
+    valid = price > 0 and (price < entry if side == "Buy" else price > entry)
+    if not valid:
+        return None, "from webhook (derived stop was not usable)"
+    return price, note
+
+
 def _execute(trade_id: int) -> None:
     trade = db.get_trade(trade_id)
     if not trade or trade["status"] != "queued":
@@ -79,6 +119,18 @@ def _execute(trade_id: int) -> None:
     with symbol_lock(symbol):
         if not settings["trading_enabled"]:
             _fail(trade_id, "trading is disabled in settings")
+            return
+
+        pair = db.get_symbol(symbol)
+        if pair is None:
+            _fail(
+                trade_id,
+                f"{symbol} is not in the trading pair list; add it in the "
+                f"dashboard with a leverage before sending signals for it",
+            )
+            return
+        if not pair["enabled"]:
+            _fail(trade_id, f"{symbol} is disabled in the trading pair list")
             return
 
         _cancel_superseded(trade)
@@ -107,11 +159,20 @@ def _execute(trade_id: int) -> None:
         target_profit = Decimal(str(settings["target_profit"]))
 
         try:
+            info = ex.instrument(symbol)
             qty, sizing = ex.size_position(symbol, entry, tp, target_profit)
-            leverage = ex.apply_leverage(symbol, get_leverage(symbol))
+            leverage = ex.apply_leverage(symbol, db.resolve_leverage(symbol))
         except ex.BybitError as exc:
             _fail(trade_id, str(exc))
             return
+
+        # The take profit drives the stop loss when an auto SL mode is on.
+        derived_sl, sl_note = auto_stop_loss(
+            side, entry, tp, qty, settings, info["tick_size"]
+        )
+        if derived_sl is not None:
+            db.update_trade(trade_id, {"sl_price": float(derived_sl)})
+            trade["sl_price"] = float(derived_sl)
 
         required = qty * entry / Decimal(leverage)
         try:
@@ -146,10 +207,10 @@ def _execute(trade_id: int) -> None:
 
         db.update_trade(trade_id, {"status": "pending", "entry_order_id": order_id})
         log.info(
-            "Trade %s: %s %s limit %s qty=%s lev=%sx tp=%s sl=%s "
+            "Trade %s: %s %s limit %s qty=%s lev=%sx tp=%s sl=%s (%s) "
             "(expected profit %s%s)",
             trade_id, side, symbol, entry, qty, leverage, trade["tp_price"],
-            trade["sl_price"], sizing["expected_profit"],
+            trade["sl_price"], sl_note, sizing["expected_profit"],
             f", size bumped to {sizing['bumped_to']}" if sizing["bumped_to"] else "",
         )
 
