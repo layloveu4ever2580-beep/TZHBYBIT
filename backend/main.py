@@ -1,0 +1,383 @@
+"""Bybit Money Management Bot - HTTP layer.
+
+    TradingView alert (JSON, one per signal)
+        |
+        v  POST /webhook          <- validates and returns in milliseconds
+    Signal queue
+        |
+        v  executor pool (3 threads)
+    size position -> set leverage -> place LIMIT entry
+        |
+        v  monitor loop (every 5s)
+    entry filled?      -> attach reduce-only TP limit + SL stop
+    TP or SL filled?   -> cancel the sibling, close the record
+    position gone?     -> reconcile and clean up
+
+Every trade carries its own TP/SL order pair rather than using position-level
+TP/SL, which is what lets several simultaneous trades on one symbol exit at
+independent levels: Bybit nets positions but not orders.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from flask import Flask, jsonify, request, send_from_directory
+from flask_cors import CORS
+
+import db
+import exchange as ex
+import executor
+import monitor
+from config import (
+    ALLOWED_ORIGINS,
+    API_KEY,
+    API_SECRET,
+    BASE_DIR,
+    PORT,
+    TESTNET,
+    WEBHOOK_SECRET,
+    log,
+)
+from leverage_config import LEVERAGE_CONFIG
+
+DIST_DIR = os.path.join(BASE_DIR, "dist")
+
+app = Flask(__name__, static_folder=None)
+
+if ALLOWED_ORIGINS.lower() in ("same-origin", "none", ""):
+    log.info("CORS disabled (same-origin only)")
+else:
+    origins = [o.strip() for o in ALLOWED_ORIGINS.split(",") if o.strip()]
+    CORS(app, resources={r"/api/*": {"origins": origins}})
+    log.info("CORS enabled for %s", origins)
+
+
+# --------------------------------------------------------------------------- #
+# Request helpers
+# --------------------------------------------------------------------------- #
+
+def read_payload() -> dict[str, Any]:
+    """TradingView posts the alert body as text/plain, not application/json."""
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict):
+        return payload
+    raw = (request.get_data(as_text=True) or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def authorized(payload: dict[str, Any]) -> bool:
+    """alert() can only send a body, so ?token= is the usual TradingView route."""
+    if not WEBHOOK_SECRET:
+        return True
+    provided = (
+        request.headers.get("X-Webhook-Secret")
+        or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        or request.args.get("token", "")
+        or str(payload.get("secret", ""))
+    )
+    return bool(provided) and hmac.compare_digest(provided, WEBHOOK_SECRET)
+
+
+def validate_signal(payload: dict[str, Any]) -> dict[str, Any]:
+    """Pure validation, no network calls, so the webhook returns immediately."""
+    symbol = ex.normalize_symbol(str(payload.get("ticker", "")))
+    if not symbol:
+        raise ValueError("'ticker' is required")
+
+    action = str(payload.get("action", "")).strip().capitalize()
+    if action not in ("Buy", "Sell"):
+        raise ValueError("'action' must be 'buy' or 'sell'")
+
+    def number(*names: str, required: bool = True) -> Decimal | None:
+        for name in names:
+            raw = payload.get(name)
+            if raw in (None, ""):
+                continue
+            try:
+                value = Decimal(str(raw))
+            except InvalidOperation as exc:
+                raise ValueError(f"'{name}' is not a valid number") from exc
+            if value <= 0:
+                raise ValueError(f"'{name}' must be greater than zero")
+            return value
+        if required:
+            raise ValueError(f"'{names[0]}' is required")
+        return None
+
+    limit = number("limit", "entry")
+    tp = number("tp")
+    sl = number("sl")
+
+    # The alert fires on the confirmation bar, before the limit entry fills, so
+    # the live price sits on the far side of the limit. Only the bracket
+    # geometry can be checked here.
+    if action == "Buy" and not (sl < limit < tp):
+        raise ValueError(f"Buy needs sl < limit < tp, got {sl} / {limit} / {tp}")
+    if action == "Sell" and not (tp < limit < sl):
+        raise ValueError(f"Sell needs tp < limit < sl, got {tp} / {limit} / {sl}")
+
+    signal_id = str(payload.get("id", "")).strip()
+    if not signal_id:
+        signal_id = f"{action}_{symbol}_{limit}"
+
+    return {
+        "signal_id": signal_id[:64],
+        "symbol": symbol,
+        "side": action,
+        "limit_price": float(limit),
+        "tp_price": float(tp),
+        "sl_price": float(sl),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Routes
+# --------------------------------------------------------------------------- #
+
+@app.get("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "time": db.now_iso(),
+        "testnet": TESTNET,
+        "credentials_configured": bool(API_KEY and API_SECRET),
+        "webhook_authenticated": bool(WEBHOOK_SECRET),
+        "queue_depth": executor.queue_depth(),
+    })
+
+
+@app.post("/webhook")
+def webhook():
+    payload = read_payload()
+    if not authorized(payload):
+        log.warning("Rejected unauthorized webhook from %s", request.remote_addr)
+        return jsonify({"error": "unauthorized"}), 401
+    if not payload:
+        return jsonify({"error": "expected a JSON body"}), 400
+
+    try:
+        signal = validate_signal(payload)
+    except ValueError as exc:
+        log.warning("Rejected signal %s: %s", payload, exc)
+        return jsonify({"error": str(exc)}), 400
+
+    existing = db.get_by_signal_id(signal["signal_id"])
+    if existing:
+        # TradingView retries on timeout; the id makes the webhook idempotent.
+        return jsonify({
+            "accepted": False,
+            "duplicate": True,
+            "trade_id": existing["id"],
+            "status": existing["status"],
+        })
+
+    trade_id = db.insert_trade({
+        **signal,
+        "status": "queued",
+        "source": "webhook",
+        "payload": json.dumps(payload)[:4000],
+    })
+    executor.submit(trade_id)
+    log.info("Queued trade %s from signal %s", trade_id, signal["signal_id"])
+
+    return jsonify({
+        "accepted": True,
+        "trade_id": trade_id,
+        "queue_depth": executor.queue_depth(),
+    }), 202
+
+
+@app.get("/api/trades")
+def read_trades():
+    try:
+        limit = min(int(request.args.get("limit", 500)), 2000)
+    except ValueError:
+        limit = 500
+
+    trades = db.list_trades(limit)
+    closed = [t for t in trades if t["status"] == "closed"]
+    wins = [t for t in closed if (t["realized_pnl"] or 0) > 0]
+    return jsonify({
+        "trades": trades,
+        "stats": {
+            "total": len(trades),
+            "queued": sum(1 for t in trades if t["status"] == "queued"),
+            "pending": sum(1 for t in trades if t["status"] == "pending"),
+            "open": sum(1 for t in trades if t["status"] == "open"),
+            "closed": len(closed),
+            "cancelled": sum(1 for t in trades if t["status"] == "cancelled"),
+            "failed": sum(1 for t in trades if t["status"] == "failed"),
+            "realized_pnl": round(sum(t["realized_pnl"] or 0 for t in closed), 4),
+            "unrealized_pnl": round(
+                sum(t["unrealized_pnl"] or 0 for t in trades if t["status"] == "open"), 4
+            ),
+            "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
+            "queue_depth": executor.queue_depth(),
+        },
+    })
+
+
+@app.patch("/api/trades/<int:trade_id>/target-profit")
+def update_target_profit(trade_id: int):
+    body = read_payload()
+    try:
+        target_profit = Decimal(str(body.get("target_profit")))
+    except (InvalidOperation, TypeError):
+        return jsonify({"error": "target_profit must be a number"}), 400
+    if target_profit <= 0:
+        return jsonify({"error": "target_profit must be greater than zero"}), 400
+
+    trade = db.get_trade(trade_id)
+    if not trade:
+        return jsonify({"error": "trade not found"}), 404
+    if trade["status"] != "open":
+        return jsonify({
+            "error": f"trade is {trade['status']}; only open trades can be adjusted",
+        }), 409
+    if not trade.get("tp_order_id"):
+        return jsonify({"error": "trade has no TP order to move"}), 409
+
+    qty = ex.to_decimal(trade.get("filled_qty") or trade.get("qty"))
+    entry = ex.to_decimal(trade.get("entry_price"))
+    if qty <= 0 or entry <= 0:
+        return jsonify({"error": "trade has no fill price or quantity"}), 409
+
+    info = ex.instrument(trade["symbol"])
+    distance = target_profit / qty
+    new_tp = entry + distance if trade["side"] == "Buy" else entry - distance
+    new_tp = ex.quantize(new_tp, info["tick_size"])
+    if new_tp <= 0:
+        return jsonify({"error": "resulting take profit price is not valid"}), 400
+
+    ex.call(
+        "amend_order",
+        category=ex.CATEGORY,
+        symbol=trade["symbol"],
+        orderId=trade["tp_order_id"],
+        price=ex.fmt(new_tp, info["tick_size"]),
+    )
+    db.update_trade(trade_id, {
+        "target_profit": float(target_profit),
+        "tp_price": float(new_tp),
+    })
+    return jsonify({"ok": True, "trade": db.get_trade(trade_id)})
+
+
+@app.post("/api/sync-trades")
+def sync_trades():
+    return jsonify({"ok": True, **monitor.run_once()})
+
+
+@app.get("/api/settings")
+def read_settings():
+    settings = db.get_settings()
+    settings["leverage_config"] = LEVERAGE_CONFIG
+    settings["testnet"] = TESTNET
+    return jsonify(settings)
+
+
+@app.post("/api/settings")
+def write_settings():
+    body = read_payload()
+    updates: dict[str, Any] = {}
+
+    if "target_profit" in body:
+        try:
+            value = float(body["target_profit"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "target_profit must be a number"}), 400
+        if value <= 0:
+            return jsonify({"error": "target_profit must be greater than zero"}), 400
+        updates["target_profit"] = value
+
+    if "max_concurrent_per_symbol" in body:
+        try:
+            value = int(body["max_concurrent_per_symbol"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "max_concurrent_per_symbol must be an integer"}), 400
+        if not 1 <= value <= 10:
+            return jsonify({
+                "error": "max_concurrent_per_symbol must be 1-10 (Bybit allows 10 "
+                         "conditional stop orders per symbol)",
+            }), 400
+        updates["max_concurrent_per_symbol"] = value
+
+    for flag in ("trading_enabled", "allow_opposite_direction"):
+        if flag in body:
+            updates[flag] = bool(body[flag])
+
+    if not updates:
+        return jsonify({"error": "no valid settings provided"}), 400
+    return jsonify(db.save_settings(updates))
+
+
+@app.get("/api/test-bybit")
+def test_bybit():
+    positions = ex.positions()
+    return jsonify({
+        "ok": True,
+        "testnet": TESTNET,
+        "server_time": ex.call("get_server_time")["time"],
+        "available_balance": float(ex.available_balance()),
+        "reserved_margin": db.reserved_margin_total(),
+        "open_positions": [
+            {"symbol": symbol, "side": side, "size": pos.get("size"),
+             "unrealised_pnl": pos.get("unrealisedPnl")}
+            for (symbol, side), pos in positions.items()
+        ],
+    })
+
+
+# --------------------------------------------------------------------------- #
+# Dashboard
+# --------------------------------------------------------------------------- #
+
+@app.get("/")
+@app.get("/<path:path>")
+def dashboard(path: str = ""):
+    if path.startswith("api/"):
+        return jsonify({"error": "not found"}), 404
+    if not os.path.isdir(DIST_DIR):
+        return jsonify({
+            "error": "dashboard not built",
+            "hint": "run 'npm run build' in frontend/ or use docker compose",
+        }), 404
+    if path and os.path.isfile(os.path.join(DIST_DIR, path)):
+        return send_from_directory(DIST_DIR, path)
+    return send_from_directory(DIST_DIR, "index.html")
+
+
+@app.errorhandler(Exception)
+def handle_unexpected(exc: Exception):
+    if isinstance(exc, ex.BybitError):
+        return jsonify({"error": str(exc)}), 502
+    code = getattr(exc, "code", 500)
+    if isinstance(code, int) and code < 500:
+        return jsonify({"error": getattr(exc, "description", str(exc))}), code
+    log.exception("Unhandled error")
+    return jsonify({"error": "internal server error"}), 500
+
+
+db.init_db()
+executor.start()
+monitor.start()
+
+
+if __name__ == "__main__":
+    log.info(
+        "Listening on port %s (testnet=%s, credentials=%s)",
+        PORT, TESTNET, bool(API_KEY and API_SECRET),
+    )
+    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)

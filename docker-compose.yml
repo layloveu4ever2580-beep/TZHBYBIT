@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    container_name: bybit-mm-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: ${PORT:-5001}
+      DB_PATH: /data/trades.db
+    ports:
+      - "${PORT:-5001}:${PORT:-5001}"
+    volumes:
+      - bot-data:/data
+
+volumes:
+  bot-data:

@@ -1,0 +1,121 @@
+//@version=5
+// 4 EMA + Fibonacci retracement strategy.
+//
+// Setup: the four EMAs must be stacked in trend order, price pulls back into a
+// Fibonacci retracement of the most recent swing leg, and a limit entry is left
+// sitting at that Fib level. The webhook is sent ONLY when the limit entry
+// actually fills, never on setup confirmation.
+//
+// TradingView alert: condition = "alert() function calls only",
+// webhook URL = https://your-server/webhook
+strategy("4 EMA Fib Strategy", overlay = true, initial_capital = 1000,
+     default_qty_type = strategy.percent_of_equity, default_qty_value = 10,
+     calc_on_every_tick = false, process_orders_on_close = true)
+
+// ---------------------------------------------------------------- inputs ----
+emaLen1   = input.int(9,   "EMA 1", minval = 1, group = "EMAs")
+emaLen2   = input.int(21,  "EMA 2", minval = 1, group = "EMAs")
+emaLen3   = input.int(50,  "EMA 3", minval = 1, group = "EMAs")
+emaLen4   = input.int(200, "EMA 4", minval = 1, group = "EMAs")
+
+swingLen  = input.int(10,   "Swing pivot length", minval = 2, group = "Fibonacci")
+fibEntry  = input.float(0.618, "Entry retracement", minval = 0.1, maxval = 0.99, step = 0.001, group = "Fibonacci")
+fibStop   = input.float(1.0,   "Stop beyond swing (x leg)", minval = 0.1, step = 0.05, group = "Fibonacci")
+rr        = input.float(2.0,   "Reward : risk", minval = 0.1, step = 0.1, group = "Fibonacci")
+expiry    = input.int(12,  "Cancel pending entry after N bars", minval = 1, group = "Fibonacci")
+
+longsOn   = input.bool(true, "Longs",  group = "Direction")
+shortsOn  = input.bool(true, "Shorts", group = "Direction")
+useSecret = input.bool(false, "Include webhook secret in payload", group = "Webhook")
+secret    = input.string("", "Webhook secret", group = "Webhook")
+
+// ------------------------------------------------------------------ emas ----
+ema1 = ta.ema(close, emaLen1)
+ema2 = ta.ema(close, emaLen2)
+ema3 = ta.ema(close, emaLen3)
+ema4 = ta.ema(close, emaLen4)
+
+bullStack = ema1 > ema2 and ema2 > ema3 and ema3 > ema4
+bearStack = ema1 < ema2 and ema2 < ema3 and ema3 < ema4
+
+plot(ema1, "EMA 1", color.new(color.aqua, 0))
+plot(ema2, "EMA 2", color.new(color.blue, 0))
+plot(ema3, "EMA 3", color.new(color.orange, 0))
+plot(ema4, "EMA 4", color.new(color.gray, 0))
+
+// ------------------------------------------------------------- swing legs ---
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+
+var float swingHigh = na
+var float swingLow  = na
+if not na(ph)
+    swingHigh := ph
+if not na(pl)
+    swingLow := pl
+
+legValid = not na(swingHigh) and not na(swingLow) and swingHigh > swingLow
+leg      = legValid ? swingHigh - swingLow : na
+
+// Retracement levels of the current leg.
+longEntry  = legValid ? swingHigh - leg * fibEntry : na
+shortEntry = legValid ? swingLow  + leg * fibEntry : na
+
+plot(longEntry,  "Long fib",  color.new(color.green, 60), style = plot.style_circles)
+plot(shortEntry, "Short fib", color.new(color.red, 60),   style = plot.style_circles)
+
+// -------------------------------------------------------------- entries -----
+var float pendingTp   = na
+var float pendingSl   = na
+var int   pendingBar  = na
+
+flat        = strategy.position_size == 0
+canArmLong  = longsOn  and flat and legValid and bullStack and close > longEntry
+canArmShort = shortsOn and flat and legValid and bearStack and close < shortEntry
+
+if canArmLong
+    entryPrice = longEntry
+    // fibStop = 1.0 puts the stop exactly at the swing low, > 1.0 pushes it beyond.
+    stopPrice  = swingHigh - leg * fibStop
+    risk       = entryPrice - stopPrice
+    if risk > 0
+        pendingTp  := entryPrice + risk * rr
+        pendingSl  := stopPrice
+        pendingBar := bar_index
+        strategy.entry("Long", strategy.long, limit = entryPrice)
+        strategy.exit("Long exit", from_entry = "Long", limit = pendingTp, stop = pendingSl)
+
+if canArmShort
+    entryPrice = shortEntry
+    stopPrice  = swingLow + leg * fibStop
+    risk       = stopPrice - entryPrice
+    if risk > 0
+        pendingTp  := entryPrice - risk * rr
+        pendingSl  := stopPrice
+        pendingBar := bar_index
+        strategy.entry("Short", strategy.short, limit = entryPrice)
+        strategy.exit("Short exit", from_entry = "Short", limit = pendingTp, stop = pendingSl)
+
+// Drop a stale pending limit entry.
+if flat and not na(pendingBar) and bar_index - pendingBar >= expiry
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    pendingBar := na
+
+// --------------------------------------------------------------- webhook ----
+// Fires on the bar where the resting limit entry became a real position.
+justFilled = strategy.position_size != 0 and strategy.position_size[1] == 0
+
+if justFilled and not na(pendingTp) and not na(pendingSl)
+    action    = strategy.position_size > 0 ? "Buy" : "Sell"
+    secretFld = useSecret and secret != "" ? ',"secret":"' + secret + '"' : ""
+    payload = '{"ticker":"' + syminfo.ticker +
+         '","action":"' + action +
+         '","entry":' + str.tostring(strategy.position_avg_price, "#.##########") +
+         ',"tp":' + str.tostring(pendingTp, "#.##########") +
+         ',"sl":' + str.tostring(pendingSl, "#.##########") +
+         secretFld + '}'
+    alert(payload, alert.freq_once_per_bar)
+
+plotshape(justFilled, "Filled", shape.triangleup, location.belowbar,
+     color.new(color.green, 0), size = size.tiny)

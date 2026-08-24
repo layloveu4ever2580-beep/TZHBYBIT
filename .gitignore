@@ -1,0 +1,29 @@
+# Secrets
+.env
+backend/.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Data
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Node / build output
+node_modules/
+backend/dist/
+frontend/dist/
+.vite/
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

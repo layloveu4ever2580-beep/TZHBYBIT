@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: bybit-mm-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: BYBIT_API_KEY
+        sync: false
+      - key: BYBIT_API_SECRET
+        sync: false
+      - key: BYBIT_TESTNET
+        value: "false"
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        value: same-origin
+      - key: DB_PATH
+        value: /data/trades.db
+    disk:
+      name: bot-data
+      mountPath: /data
+      sizeGB: 1
