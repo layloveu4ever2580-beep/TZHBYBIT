@@ -322,7 +322,25 @@ def validate_pair(raw_symbol: str, raw_leverage: Any) -> tuple[str, int, int]:
 
 @app.get("/api/symbols")
 def read_symbols():
-    return jsonify({"symbols": db.list_symbols(), "default_leverage": DEFAULT_LEVERAGE})
+    rows = db.list_symbols()
+
+    # Rows seeded from leverage_config.py never went through the exchange, so
+    # they have no recorded maximum. Backfill it once so the dashboard can show
+    # when a configured leverage is above what the contract allows.
+    for row in rows:
+        if row["max_leverage"]:
+            continue
+        try:
+            maximum = int(ex.instrument(row["symbol"])["max_leverage"])
+        except ex.BybitError as exc:
+            log.info("Could not read max leverage for %s: %s", row["symbol"], exc)
+            continue
+        db.upsert_symbol(
+            row["symbol"], row["leverage"], maximum, bool(row["enabled"])
+        )
+        row["max_leverage"] = maximum
+
+    return jsonify({"symbols": rows, "default_leverage": DEFAULT_LEVERAGE})
 
 
 @app.post("/api/symbols")

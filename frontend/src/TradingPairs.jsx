@@ -36,7 +36,7 @@ export default function TradingPairs({ symbols, defaultLeverage, api, onChange, 
   }
 
   const saveLeverage = async (row) => {
-    const next = Number(drafts[row.symbol])
+    const next = Number(drafts[row.symbol] ?? row.leverage)
     if (!(next > 0)) return
     try {
       const r = await api(`/api/symbols/${row.symbol}`, {
@@ -44,7 +44,12 @@ export default function TradingPairs({ symbols, defaultLeverage, api, onChange, 
         body: JSON.stringify({ leverage: next }),
       })
       setDrafts((d) => ({ ...d, [row.symbol]: undefined }))
-      onChange(`${row.symbol} set to ${r.symbol.leverage}x`)
+      const applied = r.symbol.leverage
+      onChange(
+        applied === next
+          ? `${row.symbol} applied on Bybit at ${applied}x`
+          : `${row.symbol} clamped to ${applied}x (contract max ${r.symbol.max_leverage}x)`,
+      )
     } catch (err) {
       onError(err.message)
     }
@@ -130,7 +135,7 @@ export default function TradingPairs({ symbols, defaultLeverage, api, onChange, 
           <tbody>
             {symbols.map((row) => {
               const draft = drafts[row.symbol]
-              const dirty = draft !== undefined && Number(draft) !== row.leverage
+              const overMax = row.max_leverage && row.leverage > row.max_leverage
               return (
                 <tr key={row.symbol}>
                   <td>
@@ -150,15 +155,25 @@ export default function TradingPairs({ symbols, defaultLeverage, api, onChange, 
                           setDrafts((d) => ({ ...d, [row.symbol]: e.target.value }))
                         }
                       />
-                      {dirty && (
-                        <button className="primary tiny" onClick={() => saveLeverage(row)}>
-                          Save
-                        </button>
-                      )}
+                      {/* Always available: re-saving the same value re-applies it
+                          on Bybit, which is how a drifted account gets resynced. */}
+                      <button
+                        className="primary tiny"
+                        onClick={() => saveLeverage(row)}
+                        title={`Apply ${draft ?? row.leverage}x on Bybit`}
+                      >
+                        Apply
+                      </button>
                     </div>
                   </td>
-                  <td className="num muted">
-                    {row.max_leverage ? `${row.max_leverage}x` : '—'}
+                  <td className="num">
+                    {row.max_leverage ? (
+                      <span className={overMax ? 'neg' : 'muted'}>
+                        {row.max_leverage}x{overMax ? ' — over limit' : ''}
+                      </span>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                   </td>
                   <td>
                     <span className={`badge ${row.enabled ? 'on' : 'off'}`}>
