@@ -201,69 +201,169 @@ Values above the instrument maximum are clamped to what Bybit allows.
 
 ## Deployment (DigitalOcean Droplet)
 
+Tested on a 1 vCPU / 1 GB Ubuntu 24.04 droplet in SGP1, which keeps latency to Bybit low. Substitute your own IP for `YOUR_IP` throughout.
+
+### 1. Docker and swap
+
+The React bundle is built inside the image, and Node can exhaust 1 GB of RAM without swap.
+
 ```bash
-# 1. SSH into your droplet
 ssh root@YOUR_IP
 
-# 2. Install Docker and add swap (1 GB droplets can OOM during the React build)
-apt update
-apt install -y docker.io docker-compose-v2
+apt update && apt install -y docker.io docker-compose-v2
 fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 echo '/swapfile none swap sw 0 0' >> /etc/fstab
+```
 
-# 3. Clone and configure
+### 2. Clone
+
+```bash
 cd /opt
 git clone https://github.com/layloveu4ever2580-beep/TZHBYBIT.git
 cd TZHBYBIT
-openssl rand -hex 32          # use this as WEBHOOK_SECRET below
+```
+
+### 3. Configure
+
+Generate the webhook token on the droplet so it never passes through a clipboard or chat log:
+
+```bash
+openssl rand -hex 32
+```
+
+Then write the environment file. The quoted `'EOF'` keeps every value literal, so `$` in a secret is safe:
+
+```bash
 cat > .env << 'EOF'
 BYBIT_API_KEY=your_key
 BYBIT_API_SECRET=your_secret
 BYBIT_TESTNET=false
-WEBHOOK_SECRET=your_long_random_secret
+WEBHOOK_SECRET=paste_the_openssl_output
 ALLOWED_ORIGINS=same-origin
 PORT=10000
 EOF
+chmod 600 .env
+```
 
-# 4. Build and run
+`docker compose` reads this file at the repository root and fails if it is missing, so create it before building.
+
+### 4. Build and run
+
+```bash
 docker compose up -d --build
+curl -s localhost:10000/health
+```
 
-# 5. Set up HTTPS with Caddy (official repo; the Ubuntu archive package lags)
+Health must report `credentials_configured: true` and `webhook_authenticated: true`. If the second is false the secret was not picked up, and the webhook is open.
+
+### 5. HTTPS with Caddy
+
+The Ubuntu archive package lags, so use the official repo:
+
+```bash
 apt install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
   | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
   | tee /etc/apt/sources.list.d/caddy-stable.list
 apt update && apt install -y caddy
+```
 
-# sslip.io resolves YOUR_IP.sslip.io to YOUR_IP, so Let's Encrypt can issue a cert
+`sslip.io` resolves `YOUR_IP.sslip.io` to `YOUR_IP`, which is enough for Let's Encrypt to issue a certificate without owning a domain:
+
+```bash
 echo 'YOUR_IP.sslip.io {
     reverse_proxy localhost:10000
 }' > /etc/caddy/Caddyfile
 systemctl restart caddy
-
-# 6. Open firewall
-ufw allow 80
-ufw allow 443
-ufw allow 22
-ufw enable
 ```
 
-To update after code changes:
+### 6. Firewall
 
 ```bash
-cd ~/Leby
-git pull
-docker compose up -d --build
+ufw allow 22 && ufw allow 80 && ufw allow 443 && ufw enable
 ```
 
-After the droplet is up:
+The compose file binds the API to `127.0.0.1`, so Caddy is the only route in. Docker writes its own iptables rules and publishes past `ufw`, so that loopback binding is what actually protects the API, not the firewall.
 
-- Add the droplet's IPv4 to the Bybit API key IP allowlist, so a leaked key is useless from anywhere else.
-- Set `WEBHOOK_SECRET` and append `?token=YOUR_SECRET` to the TradingView webhook URL.
-- The compose file binds the API to `127.0.0.1`, so Caddy is the only route in. Docker publishes past `ufw`, so keep it that way rather than relying on the firewall alone.
+### 7. Lock the API key to the droplet
 
-The dashboard has no login. Behind Caddy, restrict it with basic auth or an IP allowlist if the droplet is publicly reachable.
+Add the droplet IPv4 to the key's IP allowlist in Bybit's API management. This is the highest-value step here: it makes a leaked key useless from any other address.
+
+### 8. Point TradingView at it
+
+```
+https://YOUR_IP.sslip.io/webhook?token=YOUR_WEBHOOK_SECRET
+```
+
+Verify from your own machine first:
+
+```bash
+curl https://YOUR_IP.sslip.io/health
+```
+
+### 9. Protect the dashboard
+
+The dashboard has no login of its own. Generate a hash and put basic auth in front of it:
+
+```bash
+caddy hash-password            # prompts for the password, prints a bcrypt hash
+```
+
+```
+YOUR_IP.sslip.io {
+    handle /webhook* {
+        reverse_proxy localhost:10000
+    }
+    handle {
+        basic_auth {
+            youruser PASTE_THE_BCRYPT_HASH
+        }
+        reverse_proxy localhost:10000
+    }
+}
+```
+
+The `/webhook` path stays unauthenticated at the proxy layer because TradingView cannot send basic auth credentials; that route is protected by `WEBHOOK_SECRET` instead.
+
+## Operations
+
+Update after pushing code changes:
+
+```bash
+cd /opt/TZHBYBIT && git pull && docker compose up -d --build
+```
+
+Watch what the bot is doing:
+
+```bash
+docker compose logs -f              # follow
+docker compose logs --tail 200      # recent
+docker compose restart              # restart without rebuilding
+```
+
+The trade database lives in the `bot-data` volume at `/data/trades.db` and survives rebuilds. To back it up or inspect it:
+
+```bash
+# Consistent copy: WAL mode means a plain cat can miss recent commits
+docker compose exec bot python -c "import os,sqlite3; s=sqlite3.connect(os.environ['DB_PATH']); d=sqlite3.connect('/data/backup.db'); s.backup(d); d.close()"
+docker compose cp bot:/data/backup.db ./trades-backup.db
+
+docker compose exec bot python -c "import db; print(db.get_settings())"
+```
+
+## Going live checklist
+
+- [ ] `WEBHOOK_SECRET` set, and `/health` reports `webhook_authenticated: true`
+- [ ] Droplet IP added to the Bybit API key allowlist
+- [ ] API key expiry noted; the bot stops trading when it lapses
+- [ ] `target_profit` set small for the first session
+- [ ] `max_concurrent_per_symbol` set to 1 until the write path is proven
+- [ ] Backtest re-run at `pyramiding=8` to match the exchange's 10 conditional order cap
+- [ ] First trade watched end to end in the logs: entry placed, fill detected, TP and SL both present on Bybit, one fills, sibling cancelled
+- [ ] Basic auth in front of the dashboard
+
+The write path to Bybit (`place_order`, the stop's `triggerDirection` polarity, and the field shapes returned on a real fill) is exercised for the first time by your first live signal. Read-only diagnostics cannot cover it. Consider one minimum-size trade on a cheap symbol as a deliberate first test.
 
 ## License
 
