@@ -9,7 +9,9 @@ services:
       PORT: ${PORT:-5001}
       DB_PATH: /data/trades.db
     ports:
-      - "${PORT:-5001}:${PORT:-5001}"
+      # Loopback only: the reverse proxy terminates TLS and is the sole way in.
+      # Docker publishes past ufw, so never bind this to 0.0.0.0 on a public host.
+      - "127.0.0.1:${PORT:-5001}:${PORT:-5001}"
     volumes:
       - bot-data:/data
 

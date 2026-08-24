@@ -205,9 +205,11 @@ Values above the instrument maximum are clamped to what Bybit allows.
 # 1. SSH into your droplet
 ssh root@YOUR_IP
 
-# 2. Install Docker
+# 2. Install Docker and add swap (1 GB droplets can OOM during the React build)
 apt update
 apt install -y docker.io docker-compose-v2
+fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
 
 # 3. Clone and configure
 git clone https://github.com/your-repo/Leby.git
@@ -243,6 +245,12 @@ cd ~/Leby
 git pull
 docker compose up -d --build
 ```
+
+After the droplet is up:
+
+- Add the droplet's IPv4 to the Bybit API key IP allowlist, so a leaked key is useless from anywhere else.
+- Set `WEBHOOK_SECRET` and append `?token=YOUR_SECRET` to the TradingView webhook URL.
+- The compose file binds the API to `127.0.0.1`, so Caddy is the only route in. Docker publishes past `ufw`, so keep it that way rather than relying on the firewall alone.
 
 The dashboard has no login. Behind Caddy, restrict it with basic auth or an IP allowlist if the droplet is publicly reachable.
 
