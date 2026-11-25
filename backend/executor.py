@@ -16,6 +16,7 @@ from typing import Any
 
 import db
 import exchange as ex
+import sizing_check
 from config import EXECUTOR_THREADS, MARGIN_UTILISATION, log
 
 _queue: "queue.Queue[int]" = queue.Queue()
@@ -140,6 +141,20 @@ def _execute(trade_id: int) -> None:
             )
             return
 
+        # Entry checks 1-4 run before anything is sent to Bybit.
+        try:
+            stored = db.get_trade(trade_id) or trade
+            sizing_check.check_inputs(
+                1, entry, tp, target_profit, stored,
+                Decimal(str(db.get_settings()["target_profit"])),
+            )
+            sizing_check.check_recompute(2, symbol, entry, tp, target_profit, qty, sizing)
+            sizing_check.check_profit(3, symbol, entry, tp, target_profit, qty, sizing)
+            sizing_check.check_payload(4, symbol, entry, qty)
+        except (sizing_check.SizingCheckError, ex.BybitError) as exc:
+            _fail(trade_id, str(exc), qty=float(qty), leverage=leverage)
+            return
+
         db.update_trade(trade_id, {
             "qty": float(qty),
             "leverage": leverage,
@@ -154,6 +169,18 @@ def _execute(trade_id: int) -> None:
         except ex.BybitError as exc:
             _fail(trade_id, str(exc), qty=float(qty), leverage=leverage)
             return
+
+        # Entry check 5: read the resting order back from Bybit.
+        try:
+            if not sizing_check.check_resting_order(5, symbol, order_id, entry, qty):
+                log.warning("Trade %s: entry check 5 could not find order %s", trade_id, order_id)
+        except sizing_check.SizingCheckError as exc:
+            ex.cancel(symbol, order_id)
+            _fail(trade_id, str(exc), qty=float(qty), leverage=leverage,
+                  entry_order_id=order_id)
+            return
+        except ex.BybitError as exc:
+            log.warning("Trade %s: entry check 5 skipped, read-back failed: %s", trade_id, exc)
 
         db.update_trade(trade_id, {"status": "pending", "entry_order_id": order_id})
         log.info(
