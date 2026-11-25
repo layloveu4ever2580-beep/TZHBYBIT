@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS trades (
 
     tp_order_id      TEXT,
     sl_order_id      TEXT,
+    topup_order_id   TEXT,
+    topup_qty        REAL,
 
     exit_price       REAL,
     realized_pnl     REAL,
@@ -63,6 +65,20 @@ CREATE TABLE IF NOT EXISTS trades (
 
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status);
 CREATE INDEX IF NOT EXISTS idx_trades_symbol ON trades (symbol, side, status);
+
+CREATE TABLE IF NOT EXISTS trade_checks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id   INTEGER NOT NULL,
+    number     INTEGER NOT NULL,
+    stage      TEXT NOT NULL,
+    result     TEXT NOT NULL,
+    expected   TEXT,
+    actual     TEXT,
+    detail     TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checks_trade ON trade_checks (trade_id, number);
 
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -104,6 +120,11 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _lock, closing(_connect()) as conn:
         conn.executescript(SCHEMA)
+        # Databases created before the top-up columns existed.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(trades)")}
+        for column, kind in (("topup_order_id", "TEXT"), ("topup_qty", "REAL")):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE trades ADD COLUMN {column} {kind}")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -329,3 +350,63 @@ def active_trade_count(symbol: str) -> int:
         (symbol.upper(), *ACTIVE_STATUSES),
     )
     return int(rows[0]["n"])
+
+
+# --------------------------------------------------------------------------- #
+# Entry sizing checks (see sizing_check.py)
+# --------------------------------------------------------------------------- #
+
+def record_check(
+    trade_id: int, number: int, stage: str, result: str,
+    expected: Any = None, actual: Any = None, detail: str = "",
+) -> None:
+    with _lock, closing(_connect()) as conn:
+        conn.execute(
+            "INSERT INTO trade_checks (trade_id, number, stage, result, expected, "
+            "actual, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                trade_id, number, stage, result,
+                None if expected is None else str(expected),
+                None if actual is None else str(actual),
+                detail[:500], now_iso(),
+            ),
+        )
+        conn.commit()
+
+
+def list_checks(trade_id: int) -> list[dict[str, Any]]:
+    return _query(
+        "SELECT * FROM trade_checks WHERE trade_id = ? ORDER BY id ASC", (trade_id,)
+    )
+
+
+def latest_checks(trade_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    """Newest result per check number, for each of the given trades."""
+    if not trade_ids:
+        return {}
+    found: dict[int, dict[int, dict[str, Any]]] = {}
+    marks = ", ".join("?" for _ in trade_ids)
+    for row in _query(
+        f"SELECT * FROM trade_checks WHERE trade_id IN ({marks}) ORDER BY id ASC",
+        tuple(trade_ids),
+    ):
+        found.setdefault(row["trade_id"], {})[row["number"]] = row
+    return {tid: [per[n] for n in sorted(per)] for tid, per in found.items()}
+
+
+def has_check(trade_id: int, number: int) -> bool:
+    rows = _query(
+        "SELECT 1 FROM trade_checks WHERE trade_id = ? AND number = ? LIMIT 1",
+        (trade_id, number),
+    )
+    return bool(rows)
+
+
+def clear_check(trade_id: int, number: int) -> None:
+    """Forget a check so it runs again (after a top-up changes the position)."""
+    with _lock, closing(_connect()) as conn:
+        conn.execute(
+            "DELETE FROM trade_checks WHERE trade_id = ? AND number = ?",
+            (trade_id, number),
+        )
+        conn.commit()

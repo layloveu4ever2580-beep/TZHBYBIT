@@ -14,7 +14,8 @@ from typing import Any
 
 import db
 import exchange as ex
-from config import MONITOR_INTERVAL, log
+import sizing_check as sc
+from config import MARGIN_UTILISATION, MONITOR_INTERVAL, log
 from leverage_config import get_leverage
 
 _lock = threading.Lock()
@@ -31,6 +32,7 @@ class Pass:
         self.orders: dict[str, dict[str, dict[str, Any]]] = {}
         self.prices: dict[str, Decimal] = {}
         self.pnl: dict[str, dict[str, dict[str, Any]]] = {}
+        self.exits_checked: set[int] = set()  # check 4 ran in this pass
         self.counts = {
             "filled": 0, "closed": 0, "cancelled": 0,
             "updated": 0, "imported": 0, "repaired": 0,
@@ -56,10 +58,191 @@ class Pass:
 # Exit orders
 # --------------------------------------------------------------------------- #
 
+def _check_filled(trade: dict[str, Any], qty: Decimal) -> Decimal | None:
+    """Entry check 3: the filled quantity against what the target profit needs.
+
+    Returns the quantity still to buy when the fill is short and a top-up is
+    possible, otherwise None.
+    """
+    try:
+        target = Decimal(str(trade.get("target_profit") or 0))
+        if target <= 0 or not trade.get("limit_price") or not trade.get("tp_price"):
+            sc.record(trade["id"], 3, "unverified", actual=qty,
+                      detail="trade has no target profit or signal prices")
+            return None
+        limit = Decimal(str(trade["limit_price"]))
+        expected = sc.required_qty(
+            trade["symbol"], limit, Decimal(str(trade["tp_price"])), target
+        )
+    except (ex.BybitError, ArithmeticError) as exc:
+        sc.record(trade["id"], 3, "unverified", actual=qty, detail=str(exc))
+        return None
+
+    if qty >= expected:
+        sc.record(trade["id"], 3, "pass", expected=expected, actual=qty,
+                  detail="" if qty == expected else "filled more than expected")
+        return None
+
+    topup, reason = sc.topup_plan(trade["symbol"], limit, expected - qty)
+    if topup is None:
+        log.error("Trade %s filled %s of %s and cannot be topped up: %s",
+                  trade["id"], qty, expected, reason)
+        sc.record(trade["id"], 3, "uncorrectable", expected=expected, actual=qty,
+                  detail=reason)
+    return topup
+
+
+def _place_topup(trade: dict[str, Any], qty: Decimal) -> None:
+    """Buy the missing quantity with a limit order at the trade's own limit.
+
+    The existing exit legs are amended to the new total when it fills; no new
+    TP or SL order is created, so the conditional-order cap is unaffected.
+    """
+    symbol, side = trade["symbol"], trade["side"]
+    limit = Decimal(str(trade["limit_price"]))
+    held = Decimal(str(trade.get("filled_qty") or trade.get("qty") or 0))
+    expected = held + qty
+    try:
+        leverage = Decimal(trade.get("leverage") or 1)
+        free = ex.available_balance() - Decimal(str(db.reserved_margin_total()))
+        required = qty * limit / leverage
+        if free <= 0 or required > free * Decimal(str(MARGIN_UTILISATION)):
+            raise ex.BybitError(
+                f"not enough free margin for the top-up: need {required:.2f}, "
+                f"{free:.2f} uncommitted"
+            )
+        order_id = ex.place_limit_entry(symbol, side, qty, limit)
+    except ex.BybitError as exc:
+        log.error("Trade %s: top-up of %s failed: %s", trade["id"], qty, exc)
+        sc.record(trade["id"], 3, "uncorrectable", expected=expected, actual=held,
+                  detail=f"top-up of {qty} not placed: {exc}")
+        return
+    db.update_trade(trade["id"], {"topup_order_id": order_id, "topup_qty": float(qty)})
+    sc.record(trade["id"], 3, "corrected", expected=expected, actual=held,
+              detail=f"top-up {qty} placed as order {order_id}; exits follow on fill")
+    log.info("Trade %s: topping up %s (order %s)", trade["id"], qty, order_id)
+
+
+def _compare_legs(trade: dict[str, Any], qty: Decimal) -> tuple[str, str]:
+    """Read both exit legs back from Bybit and amend any that differ from the
+    position quantity and the signal's TP and SL prices."""
+    symbol = trade["symbol"]
+    legs = {"tp": trade.get("tp_order_id"), "sl": trade.get("sl_order_id")}
+    prices = {
+        "tp": Decimal(str(trade["tp_price"])),
+        "sl": Decimal(str(trade["sl_price"])),
+    }
+    try:
+        wrong, missing = sc.leg_problems(symbol, qty, ex.open_orders(symbol), legs, prices)
+        if wrong:
+            for leg, order_id, _got in wrong:
+                if leg == "tp":
+                    ex.amend_order(symbol, order_id, qty=qty, price=prices["tp"])
+                else:
+                    ex.amend_order(symbol, order_id, qty=qty, trigger_price=prices["sl"])
+            names = ", ".join(f"{leg} qty {got}" for leg, _oid, got in wrong)
+            wrong_after, _ = sc.leg_problems(
+                symbol, qty, ex.open_orders(symbol), legs, prices
+            )
+            if wrong_after:
+                return "fail", f"legs still differ after amending ({names}, want {qty})"
+            return "corrected", f"amended {names} to {qty}"
+    except ex.BybitError as exc:
+        return "unverified", str(exc)
+    if missing:
+        return "unverified", f"not found among live orders: {', '.join(missing)}"
+    return "pass", ""
+
+
+def _check_exits(trade: dict[str, Any], qty: Decimal, state: Pass) -> None:
+    """Entry check 4: TP and SL legs as they rest on Bybit."""
+    result, detail = _compare_legs(trade, qty)
+    if result == "fail":
+        log.error("Trade %s: entry check 4 failed: %s", trade["id"], detail)
+    sc.record(trade["id"], 4, result, expected=qty, detail=detail)
+    state.exits_checked.add(trade["id"])
+
+
+def _check_open(trade: dict[str, Any], state: Pass) -> None:
+    """Entry check 5: the live position and both legs while the trade is open."""
+    symbol, side = trade["symbol"], trade["side"]
+    qty = Decimal(str(trade.get("filled_qty") or trade.get("qty") or 0))
+    problems = []
+    position = state.positions.get((symbol, side))
+    size = ex.to_decimal(position.get("size")) if position else Decimal(0)
+    if size < qty:
+        problems.append(f"Bybit position {size} is smaller than the trade's {qty}")
+    if trade.get("target_profit") and trade.get("entry_price") and trade.get("tp_price"):
+        try:
+            sc.check_open_profit(
+                symbol, qty, Decimal(str(trade["entry_price"])),
+                Decimal(str(trade["tp_price"])), Decimal(str(trade["target_profit"])),
+            )
+        except (sc.SizingCheckError, ex.BybitError) as exc:
+            problems.append(str(exc))
+    result, detail = _compare_legs(trade, qty)
+    if problems:
+        result, detail = "fail", "; ".join([*problems, detail] if detail else problems)
+    if result == "fail":
+        log.error("Trade %s: entry check 5 failed: %s", trade["id"], detail)
+    sc.record(trade["id"], 5, result, expected=qty, actual=size, detail=detail)
+
+
+def _settle_topup(trade: dict[str, Any], state: Pass) -> bool:
+    """Fold a filled top-up into the trade: amend both legs to the new total.
+
+    Returns True when the top-up was resolved on this pass.
+    """
+    symbol, order_id = trade["symbol"], trade["topup_order_id"]
+    order = state.open_orders(symbol).get(order_id)
+    if order is not None:
+        filled = ex.to_decimal(order.get("cumExecQty"))
+        if filled <= 0:
+            return False
+        ex.cancel(symbol, order_id)  # keep one matching exit pair: drop the rest
+        avg = ex.to_decimal(order.get("avgPrice"))
+        status = "PartiallyFilled"
+    else:
+        final = ex.order_state(symbol, order_id)
+        filled = ex.to_decimal(final.get("cumExecQty"))
+        avg = ex.to_decimal(final.get("avgPrice"))
+        status = final.get("orderStatus", "")
+        if not final:
+            return False
+
+    held = Decimal(str(trade.get("filled_qty") or trade.get("qty") or 0))
+    fields: dict[str, Any] = {"topup_order_id": None, "topup_qty": None}
+    if filled <= 0:
+        db.update_trade(trade["id"], fields)
+        sc.record(trade["id"], 3, "uncorrectable", actual=held,
+                  detail=f"top-up order ended {status} without filling")
+        return True
+
+    total = held + filled
+    old_entry = ex.to_decimal(trade.get("entry_price"))
+    if avg > 0 and old_entry > 0:
+        fields["entry_price"] = float((old_entry * held + avg * filled) / total)
+    fields.update({"filled_qty": float(total), "qty": float(total)})
+    db.update_trade(trade["id"], fields)
+    trade = {**trade, **fields}
+    result, detail = _compare_legs(trade, total)
+    sc.record(trade["id"], 3, "corrected", actual=total,
+              detail=f"top-up filled {filled}, position now {total}; legs {result}")
+    # Re-run checks 4 and 5 against the new total.
+    db.clear_check(trade["id"], 4)
+    db.clear_check(trade["id"], 5)
+    sc.record(trade["id"], 4, result, expected=total, detail=detail)
+    state.exits_checked.add(trade["id"])
+    state.orders.pop(symbol, None)
+    log.info("Trade %s: top-up filled, position %s -> %s", trade["id"], held, total)
+    return True
+
+
 def _attach_exits(trade: dict[str, Any], qty: Decimal, entry_price: Decimal,
                   state: Pass) -> None:
     """Give the freshly filled trade its own reduce-only TP limit + SL stop."""
     symbol, side = trade["symbol"], trade["side"]
+    shortfall = _check_filled(trade, qty)
     fields: dict[str, Any] = {
         "status": "open",
         "filled_qty": float(qty),
@@ -98,6 +281,14 @@ def _attach_exits(trade: dict[str, Any], qty: Decimal, entry_price: Decimal,
         trade["id"], side, symbol, qty, entry_price,
         fields.get("tp_order_id", "MISSING"), fields.get("sl_order_id", "MISSING"),
     )
+
+    # Entry check 4 reads the new exit legs back; the top-up (if the fill was
+    # short) goes out last so the filled quantity is already protected.
+    trade = {**trade, **fields}
+    if trade.get("tp_order_id") and trade.get("sl_order_id"):
+        _check_exits(trade, qty, state)
+    if shortfall:
+        _place_topup(trade, shortfall)
 
 
 def _repair_missing_exits(trade: dict[str, Any], state: Pass) -> bool:
@@ -148,8 +339,12 @@ def _close(trade: dict[str, Any], reason: str, state: Pass,
     symbol = trade["symbol"]
     if sibling and trade.get(sibling):
         ex.cancel(symbol, trade[sibling])
+    if trade.get("topup_order_id"):
+        ex.cancel(symbol, trade["topup_order_id"])
 
     fields: dict[str, Any] = {
+        "topup_order_id": None,
+        "topup_qty": None,
         "status": "closed",
         "close_reason": reason,
         "unrealized_pnl": 0.0,
@@ -275,6 +470,9 @@ def _handle_open(trade: dict[str, Any], state: Pass) -> None:
         _close(trade, reason, state, exit_order_id=exit_id)
         return
 
+    if trade.get("topup_order_id") and _settle_topup(trade, state):
+        return
+
     if not trade.get("tp_order_id") or not trade.get("sl_order_id"):
         if _repair_missing_exits(trade, state):
             return
@@ -305,6 +503,14 @@ def _handle_open(trade: dict[str, Any], state: Pass) -> None:
                         trade["id"], final.get("orderStatus"))
             db.update_trade(trade["id"], {"sl_order_id": None})
             return
+
+    # Entry checks 4 and 5 for trades whose exits were attached or repaired
+    # earlier; check 5 waits for a pass after check 4.
+    if tp_id and sl_id and trade["id"] not in state.exits_checked:
+        if not db.has_check(trade["id"], 4):
+            _check_exits(trade, ex.to_decimal(trade.get("filled_qty") or trade.get("qty")), state)
+        elif not db.has_check(trade["id"], 5):
+            _check_open(trade, state)
 
     # Still live: per-trade unrealized PnL from this trade's own entry price.
     mark = ex.to_decimal(position.get("markPrice"))

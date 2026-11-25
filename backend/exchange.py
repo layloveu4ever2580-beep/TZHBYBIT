@@ -311,6 +311,24 @@ def cancel(symbol: str, order_id: str) -> bool:
         return False
 
 
+def amend_order(
+    symbol: str, order_id: str, qty: Decimal | None = None,
+    price: Decimal | None = None, trigger_price: Decimal | None = None,
+) -> None:
+    """Change the quantity, limit price and/or trigger price of a live order."""
+    info = instrument(symbol)
+    params: dict[str, Any] = {"category": CATEGORY, "symbol": symbol, "orderId": order_id}
+    if qty is not None:
+        params["qty"] = fmt(qty, info["qty_step"])
+    if price is not None:
+        params["price"] = fmt(quantize(price, info["tick_size"]), info["tick_size"])
+    if trigger_price is not None:
+        params["triggerPrice"] = fmt(
+            quantize(trigger_price, info["tick_size"]), info["tick_size"]
+        )
+    call("amend_order", **params)
+
+
 def open_orders(symbol: str) -> dict[str, dict[str, Any]]:
     """Live orders for a symbol, keyed by order id (includes untriggered stops)."""
     result: dict[str, dict[str, Any]] = {}

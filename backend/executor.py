@@ -68,6 +68,68 @@ def _cancel_superseded(trade: dict[str, Any]) -> None:
         log.info("Trade %s superseded by trade %s", previous["id"], trade["id"])
 
 
+def _cancel_confirmed(symbol: str, order_id: str) -> bool:
+    """Cancel an order and confirm on Bybit that it is no longer resting."""
+    for _ in range(3):
+        ex.cancel(symbol, order_id)
+        try:
+            if order_id not in ex.open_orders(symbol):
+                return True
+        except ex.BybitError as exc:
+            log.warning("Could not confirm cancel of %s on %s: %s", order_id, symbol, exc)
+    return False
+
+
+def _verify_resting(
+    trade_id: int, symbol: str, order_id: str, entry: Decimal, qty: Decimal,
+    leverage: int,
+) -> bool:
+    """Entry check 2: read the resting order back from Bybit.
+
+    A wrong quantity or price is amended in place. If that does not fix it the
+    order is cancelled and the trade fails. If the cancel cannot be confirmed
+    the trade stays pending, with the problem on it, so the monitor still
+    tracks the order instead of leaving it live with nothing watching it.
+    Returns False when the trade was failed.
+    """
+    try:
+        found = sizing_check.check_resting_order(2, symbol, order_id, entry, qty)
+    except sizing_check.SizingCheckError as exc:
+        problem = str(exc)
+    except ex.BybitError as exc:
+        log.warning("Trade %s: entry check 2 skipped, read-back failed: %s", trade_id, exc)
+        sizing_check.record(trade_id, 2, "unverified", expected=qty, detail=str(exc))
+        return True
+    else:
+        result = "pass" if found else "unverified"
+        if not found:
+            log.warning("Trade %s: entry check 2 could not find order %s", trade_id, order_id)
+        sizing_check.record(trade_id, 2, result, expected=qty,
+                            actual=qty if found else None, detail=order_id)
+        return True
+
+    log.error("Trade %s: %s; amending the order", trade_id, problem)
+    try:
+        ex.amend_order(symbol, order_id, qty=qty, price=entry)
+        sizing_check.check_resting_order(2, symbol, order_id, entry, qty)
+    except (sizing_check.SizingCheckError, ex.BybitError) as exc:
+        log.error("Trade %s: amend did not fix the entry order: %s", trade_id, exc)
+    else:
+        sizing_check.record(trade_id, 2, "corrected", expected=qty, actual=qty,
+                            detail=f"amended in place: {problem}"[:500])
+        return True
+
+    sizing_check.record(trade_id, 2, "fail", expected=qty, detail=problem)
+    if _cancel_confirmed(symbol, order_id):
+        _fail(trade_id, problem, qty=float(qty), leverage=leverage,
+              entry_order_id=order_id)
+        return False
+    message = f"{problem}; cancel NOT confirmed, order {order_id} may still be live"
+    log.critical("Trade %s: %s", trade_id, message)
+    db.update_trade(trade_id, {"error": message[:500]})
+    return True
+
+
 def _execute(trade_id: int) -> None:
     trade = db.get_trade(trade_id)
     if not trade or trade["status"] != "queued":
@@ -141,19 +203,22 @@ def _execute(trade_id: int) -> None:
             )
             return
 
-        # Entry checks 1-4 run before anything is sent to Bybit.
+        # Entry check 1 runs before anything is sent to Bybit.
         try:
             stored = db.get_trade(trade_id) or trade
-            sizing_check.check_inputs(
-                1, entry, tp, target_profit, stored,
+            sizing_check.check_presubmit(
+                symbol, entry, tp, target_profit, qty, sizing, stored,
                 Decimal(str(db.get_settings()["target_profit"])),
             )
-            sizing_check.check_recompute(2, symbol, entry, tp, target_profit, qty, sizing)
-            sizing_check.check_profit(3, symbol, entry, tp, target_profit, qty, sizing)
-            sizing_check.check_payload(4, symbol, entry, qty)
         except (sizing_check.SizingCheckError, ex.BybitError) as exc:
+            sizing_check.record(trade_id, 1, "fail", detail=str(exc))
             _fail(trade_id, str(exc), qty=float(qty), leverage=leverage)
             return
+        sizing_check.record(
+            trade_id, 1, "pass", expected=qty, actual=qty,
+            detail=f"expected profit {sizing['expected_profit']}"
+            + (f", raised to {sizing['bumped_to']}" if sizing["bumped_to"] else ""),
+        )
 
         db.update_trade(trade_id, {
             "qty": float(qty),
@@ -170,19 +235,9 @@ def _execute(trade_id: int) -> None:
             _fail(trade_id, str(exc), qty=float(qty), leverage=leverage)
             return
 
-        # Entry check 5: read the resting order back from Bybit.
-        try:
-            if not sizing_check.check_resting_order(5, symbol, order_id, entry, qty):
-                log.warning("Trade %s: entry check 5 could not find order %s", trade_id, order_id)
-        except sizing_check.SizingCheckError as exc:
-            ex.cancel(symbol, order_id)
-            _fail(trade_id, str(exc), qty=float(qty), leverage=leverage,
-                  entry_order_id=order_id)
-            return
-        except ex.BybitError as exc:
-            log.warning("Trade %s: entry check 5 skipped, read-back failed: %s", trade_id, exc)
-
         db.update_trade(trade_id, {"status": "pending", "entry_order_id": order_id})
+        if not _verify_resting(trade_id, symbol, order_id, entry, qty, leverage):
+            return
         log.info(
             "Trade %s: %s %s limit %s qty=%s lev=%sx tp=%s sl=%s "
             "(expected profit %s%s)",

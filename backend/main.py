@@ -207,6 +207,9 @@ def read_trades():
         limit = 500
 
     trades = db.list_trades(limit)
+    checks = db.latest_checks([t["id"] for t in trades])
+    for trade in trades:
+        trade["checks"] = checks.get(trade["id"], [])
     closed = [t for t in trades if t["status"] == "closed"]
     wins = [t for t in closed if (t["realized_pnl"] or 0) > 0]
     return jsonify({
@@ -227,6 +230,13 @@ def read_trades():
             "queue_depth": executor.queue_depth(),
         },
     })
+
+
+@app.get("/api/trades/<int:trade_id>/checks")
+def read_trade_checks(trade_id: int):
+    if not db.get_trade(trade_id):
+        return jsonify({"error": "trade not found"}), 404
+    return jsonify({"trade_id": trade_id, "checks": db.list_checks(trade_id)})
 
 
 @app.patch("/api/trades/<int:trade_id>/target-profit")

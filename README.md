@@ -73,6 +73,22 @@ Position size comes from the target profit and the limit entry price: `qty = tar
 | `cancelled` | resting entry never filled (superseded, target hit first, or cancelled on Bybit) |
 | `failed` | rejected by validation, sizing, the margin check, or Bybit |
 
+### Entry sizing check
+
+The limit price comes from the signal; the bot derives the quantity so that `qty * |tp - limit|` equals the target profit. Each trade is verified five times, one check per stage of its life (`backend/sizing_check.py`), and every result is stored per trade:
+
+1. **pre_placement**: the quantity is re-derived from the formula (and the stored signal, current target and order payload are compared) before anything is sent
+2. **order_accepted**: the resting limit order is read back from Bybit and its quantity and price compared
+3. **filled**: the filled quantity is compared with what the target profit needs
+4. **exits_attached**: the TP and SL legs are read back from Bybit and compared with the position quantity and the signal's TP/SL prices
+5. **open**: on a later monitor pass, the live position, both legs and the profit at TP are checked again
+
+When the exchange holds less than the target needs, the bot corrects it instead of rejecting the trade. A wrong resting order is amended in place (check 2). A short fill gets a top-up limit order at the trade's own limit for the missing quantity (check 3); when it fills, the existing TP and SL legs are amended to the new total, so no extra conditional orders are created and the 10-per-symbol cap is unaffected. A top-up needs free margin within `MARGIN_UTILISATION` and is never raised to the exchange minimum; if it cannot be placed the trade keeps running at the filled size and the check is recorded as `uncorrectable`. Legs that differ are amended (checks 4 and 5).
+
+Failure behaviour: if check 1 fails nothing is sent and the trade is `failed` with the reason. If check 2 cannot be fixed the order is cancelled and the cancel is confirmed on Bybit before the trade is marked `failed`; if the cancel cannot be confirmed the trade stays `pending` with the problem in `error` and a critical log line, so the monitor still tracks the order. If Bybit cannot return the data for a check the result is `unverified` and the trade continues. A quantity raised to the exchange minimum quantity or notional makes the profit exceed the target; that is accepted.
+
+Results are `pass`, `corrected`, `uncorrectable`, `unverified` or `fail`. Read them from `GET /api/trades/:id/checks` (full history) or the `checks` field of each trade in `GET /api/trades` (latest per check). Run the tests from `backend/` with `python -m unittest discover -s tests -v`.
+
 ## Exchange limits that shape the design
 
 Bybit allows 500 active orders per symbol but only **10 conditional (stop) orders per symbol**, per the [place order documentation](https://bybit-exchange.github.io/docs/v5/order/create-order). Every open trade holds one conditional SL, so concurrency is capped at `MAX_CONCURRENT_PER_SYMBOL` (default 8, leaving headroom).
@@ -182,6 +198,7 @@ Pine's `alert()` can only send a body, so authenticate through the URL: `https:/
 | POST | `/api/settings` | Update bot settings |
 | POST | `/webhook` | Receive trade signals (returns `202`) |
 | GET | `/api/trades` | List trades with aggregate stats |
+| GET | `/api/trades/:id/checks` | The five entry sizing checks recorded for a trade |
 | PATCH | `/api/trades/:id/target-profit` | Move an open trade's TP limit to a new target profit |
 | POST | `/api/sync-trades` | Run a monitor pass immediately |
 | GET | `/api/symbols` | List configured trading pairs |
