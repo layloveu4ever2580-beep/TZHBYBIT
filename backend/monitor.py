@@ -22,6 +22,7 @@ _lock = threading.Lock()
 
 FILLED_STATES = ("Filled", "PartiallyFilledCanceled")
 DEAD_STATES = ("Cancelled", "Rejected", "Deactivated", "Untriggered")
+TERMINAL_STATES = FILLED_STATES + DEAD_STATES
 
 
 class Pass:
@@ -58,11 +59,12 @@ class Pass:
 # Exit orders
 # --------------------------------------------------------------------------- #
 
-def _check_filled(trade: dict[str, Any], qty: Decimal) -> Decimal | None:
+def _check_filled(trade: dict[str, Any], qty: Decimal, allow_topup: bool = True) -> Decimal | None:
     """Entry check 3: the filled quantity against what the target profit needs.
 
     Returns the quantity still to buy when the fill is short and a top-up is
-    possible, otherwise None.
+    possible, otherwise None. While the entry order is still working,
+    ``allow_topup`` is False: the remaining fills are tracked instead.
     """
     try:
         target = Decimal(str(trade.get("target_profit") or 0))
@@ -81,6 +83,11 @@ def _check_filled(trade: dict[str, Any], qty: Decimal) -> Decimal | None:
     if qty >= expected:
         sc.record(trade["id"], 3, "pass", expected=expected, actual=qty,
                   detail="" if qty == expected else "filled more than expected")
+        return None
+
+    if not allow_topup:
+        sc.record(trade["id"], 3, "tracking", expected=expected, actual=qty,
+                  detail="entry order still working; exits follow each fill")
         return None
 
     topup, reason = sc.topup_plan(trade["symbol"], limit, expected - qty)
@@ -123,7 +130,8 @@ def _place_topup(trade: dict[str, Any], qty: Decimal) -> None:
     log.info("Trade %s: topping up %s (order %s)", trade["id"], qty, order_id)
 
 
-def _compare_legs(trade: dict[str, Any], qty: Decimal) -> tuple[str, str]:
+def _compare_legs(trade: dict[str, Any], qty: Decimal,
+                  orders: dict[str, dict[str, Any]] | None = None) -> tuple[str, str]:
     """Read both exit legs back from Bybit and amend any that differ from the
     position quantity and the signal's TP and SL prices."""
     symbol = trade["symbol"]
@@ -133,7 +141,9 @@ def _compare_legs(trade: dict[str, Any], qty: Decimal) -> tuple[str, str]:
         "sl": Decimal(str(trade["sl_price"])),
     }
     try:
-        wrong, missing = sc.leg_problems(symbol, qty, ex.open_orders(symbol), legs, prices)
+        if orders is None:
+            orders = ex.open_orders(symbol)
+        wrong, missing = sc.leg_problems(symbol, qty, orders, legs, prices)
         if wrong:
             for leg, order_id, _got in wrong:
                 if leg == "tp":
@@ -152,6 +162,18 @@ def _compare_legs(trade: dict[str, Any], qty: Decimal) -> tuple[str, str]:
     if missing:
         return "unverified", f"not found among live orders: {', '.join(missing)}"
     return "pass", ""
+
+
+def _cancel_confirmed(symbol: str, order_id: str) -> bool:
+    """Cancel an order and confirm on Bybit that it is no longer resting."""
+    for _ in range(3):
+        ex.cancel(symbol, order_id)
+        try:
+            if order_id not in ex.open_orders(symbol):
+                return True
+        except ex.BybitError as exc:
+            log.warning("Could not confirm cancel of %s on %s: %s", order_id, symbol, exc)
+    return False
 
 
 def _check_exits(trade: dict[str, Any], qty: Decimal, state: Pass) -> None:
@@ -199,9 +221,15 @@ def _settle_topup(trade: dict[str, Any], state: Pass) -> bool:
         filled = ex.to_decimal(order.get("cumExecQty"))
         if filled <= 0:
             return False
-        ex.cancel(symbol, order_id)  # keep one matching exit pair: drop the rest
-        avg = ex.to_decimal(order.get("avgPrice"))
-        status = "PartiallyFilled"
+        if not _cancel_confirmed(symbol, order_id):
+            log.warning("Trade %s: top-up cancel not confirmed; retrying", trade["id"])
+            return False
+        final = ex.order_state(symbol, order_id)
+        if not final:
+            return False
+        filled = ex.to_decimal(final.get("cumExecQty"))
+        avg = ex.to_decimal(final.get("avgPrice"))
+        status = final.get("orderStatus", "")
     else:
         final = ex.order_state(symbol, order_id)
         filled = ex.to_decimal(final.get("cumExecQty"))
@@ -235,14 +263,24 @@ def _settle_topup(trade: dict[str, Any], state: Pass) -> bool:
     state.exits_checked.add(trade["id"])
     state.orders.pop(symbol, None)
     log.info("Trade %s: top-up filled, position %s -> %s", trade["id"], held, total)
+    # A top-up can partial-fill too. Keep going until the target size is
+    # reached instead of leaving the position short.
+    shortfall = _check_filled(trade, total)
+    if shortfall:
+        _place_topup(trade, shortfall)
     return True
 
 
 def _attach_exits(trade: dict[str, Any], qty: Decimal, entry_price: Decimal,
-                  state: Pass) -> None:
-    """Give the freshly filled trade its own reduce-only TP limit + SL stop."""
+                  state: Pass, allow_topup: bool = True) -> None:
+    """Give the freshly filled trade its own reduce-only TP limit + SL stop.
+
+    A partially filled entry that is still working passes ``allow_topup=False``:
+    its remaining fills are tracked and the same legs are amended, rather than
+    cancelling the entry and placing a second order.
+    """
     symbol, side = trade["symbol"], trade["side"]
-    shortfall = _check_filled(trade, qty)
+    shortfall = _check_filled(trade, qty, allow_topup=allow_topup)
     fields: dict[str, Any] = {
         "status": "open",
         "filled_qty": float(qty),
@@ -333,16 +371,108 @@ def _repair_missing_exits(trade: dict[str, Any], state: Pass) -> bool:
     return True
 
 
+def _filled_qty(trade: dict[str, Any]) -> Decimal:
+    value = trade.get("filled_qty")
+    return Decimal(str(value if value is not None else trade.get("qty") or 0))
+
+
+def _sync_fill(trade: dict[str, Any], qty: Decimal, entry_price: Decimal,
+               state: Pass) -> None:
+    """Record a cumulative entry fill and move both exit legs to that quantity."""
+    symbol = trade["symbol"]
+    fields: dict[str, Any] = {
+        "status": "open",
+        "filled_qty": float(qty),
+        "qty": float(qty),
+        "entry_price": float(entry_price),
+        "reserved_margin": 0.0,
+        "error": None,
+    }
+    if not trade.get("filled_at"):
+        fields["filled_at"] = db.now_iso()
+    db.update_trade(trade["id"], fields)
+    updated = {**trade, **fields}
+
+    _check_filled(updated, qty, allow_topup=False)
+    if _repair_missing_exits(updated, state):
+        updated = db.get_trade(trade["id"]) or updated
+    result, detail = _compare_legs(updated, qty)
+    if result == "fail":
+        log.error("Trade %s: exit sync failed: %s", trade["id"], detail)
+    sc.record(trade["id"], 4, result, expected=qty, detail=detail)
+    db.clear_check(trade["id"], 5)
+    state.exits_checked.add(trade["id"])
+    state.orders.pop(symbol, None)
+    log.info(
+        "Trade %s: entry fill is now %s @ %s; TP/SL qty %s",
+        trade["id"], qty, entry_price, qty,
+    )
+
+
+def _sync_entry_order(trade: dict[str, Any], state: Pass) -> None:
+    """Follow a still-working entry order through every partial fill.
+
+    The entry order is left on the book. Each pass reads its cumulative fill
+    and amends the TP/SL legs to match, so a 50,000 order filled in five pieces
+    ends with 50,000 of protection rather than just the first piece.
+    """
+    order_id = trade.get("entry_order_id")
+    if not order_id:
+        return
+    symbol = trade["symbol"]
+    order = state.open_orders(symbol).get(order_id)
+    if order is not None:
+        filled = ex.to_decimal(order.get("cumExecQty"))
+        if filled > _filled_qty(trade):
+            avg = ex.to_decimal(order.get("avgPrice"))
+            if avg <= 0:
+                avg = ex.to_decimal(trade.get("entry_price")) or Decimal(str(trade["limit_price"]))
+            _sync_fill(trade, filled, avg, state)
+        return
+
+    final = ex.order_state(symbol, order_id)
+    if not final:
+        return
+    status = final.get("orderStatus", "")
+    filled = ex.to_decimal(final.get("cumExecQty"))
+    if filled > _filled_qty(trade):
+        avg = ex.to_decimal(final.get("avgPrice"))
+        if avg <= 0:
+            avg = ex.to_decimal(trade.get("entry_price")) or Decimal(str(trade["limit_price"]))
+        _sync_fill(trade, filled, avg, state)
+
+    if status in TERMINAL_STATES:
+        db.update_trade(trade["id"], {"entry_order_id": None})
+        # A cancelled/rejected entry that still has a remainder gets the
+        # top-up path. A fully filled entry needs nothing more.
+        if filled > 0 and (status in DEAD_STATES or status == "PartiallyFilledCanceled"):
+            updated = db.get_trade(trade["id"]) or trade
+            if not updated.get("topup_order_id"):
+                shortfall = _check_filled(updated, filled, allow_topup=True)
+                if shortfall:
+                    _place_topup(updated, shortfall)
+
+
 def _close(trade: dict[str, Any], reason: str, state: Pass,
            sibling: str | None = None, exit_order_id: str | None = None) -> None:
     """Cancel the sibling exit order and close the local record."""
     symbol = trade["symbol"]
+    if trade.get("entry_order_id"):
+        if not _cancel_confirmed(symbol, trade["entry_order_id"]):
+            problem = f"entry order {trade['entry_order_id']} may still be live"
+            log.critical("Trade %s: %s", trade["id"], problem)
+            for key in ("tp_order_id", "sl_order_id", "topup_order_id"):
+                if trade.get(key):
+                    ex.cancel(symbol, trade[key])
+            db.update_trade(trade["id"], {"error": problem[:500]})
+            return
     if sibling and trade.get(sibling):
         ex.cancel(symbol, trade[sibling])
     if trade.get("topup_order_id"):
         ex.cancel(symbol, trade["topup_order_id"])
 
     fields: dict[str, Any] = {
+        "entry_order_id": None,
         "topup_order_id": None,
         "topup_qty": None,
         "status": "closed",
@@ -404,23 +534,36 @@ def _handle_pending(trade: dict[str, Any], state: Pass) -> None:
     if order is not None:
         filled = ex.to_decimal(order.get("cumExecQty"))
         if filled > 0:
-            # Partially filled and still resting: protect what we have and drop
-            # the remainder so the trade keeps a single matching exit pair.
-            ex.cancel(symbol, order_id)
+            # Keep the entry working. Cancelling here loses the rest of the
+            # order and leaves TP/SL stuck on the first partial fill.
             avg = ex.to_decimal(order.get("avgPrice")) or Decimal(str(trade["limit_price"]))
-            _attach_exits(trade, filled, avg, state)
+            _attach_exits(trade, filled, avg, state, allow_topup=False)
             return
 
         if _target_hit_before_fill(trade, state):
-            ex.cancel(symbol, order_id)
-            db.update_trade(trade["id"], {
-                "status": "cancelled",
-                "close_reason": "target_hit_before_fill",
-                "reserved_margin": 0.0,
-            })
-            state.counts["cancelled"] += 1
-            log.info("Trade %s cancelled: TP reached before the entry filled",
-                     trade["id"])
+            if _cancel_confirmed(symbol, order_id):
+                final = ex.order_state(symbol, order_id)
+                filled = ex.to_decimal(final.get("cumExecQty"))
+                if filled > 0:
+                    avg = ex.to_decimal(final.get("avgPrice")) or Decimal(str(trade["limit_price"]))
+                    _attach_exits(trade, filled, avg, state, allow_topup=False)
+                    db.update_trade(trade["id"], {"entry_order_id": None})
+                    log.info(
+                        "Trade %s filled %s before the cancel; exits attached",
+                        trade["id"], filled,
+                    )
+                else:
+                    db.update_trade(trade["id"], {
+                        "status": "cancelled",
+                        "close_reason": "target_hit_before_fill",
+                        "reserved_margin": 0.0,
+                    })
+                    state.counts["cancelled"] += 1
+                    log.info("Trade %s cancelled: TP reached before the entry filled",
+                             trade["id"])
+            else:
+                log.warning("Trade %s: entry cancel not confirmed; retrying",
+                            trade["id"])
         return
 
     # Not live any more: resolve what happened to it.
@@ -430,7 +573,10 @@ def _handle_pending(trade: dict[str, Any], state: Pass) -> None:
 
     if filled > 0:
         avg = ex.to_decimal(final.get("avgPrice")) or Decimal(str(trade["limit_price"]))
-        _attach_exits(trade, filled, avg, state)
+        _attach_exits(trade, filled, avg, state,
+                      allow_topup=status in TERMINAL_STATES)
+        if status in TERMINAL_STATES:
+            db.update_trade(trade["id"], {"entry_order_id": None})
     elif status in DEAD_STATES:
         db.update_trade(trade["id"], {
             "status": "cancelled",
@@ -448,7 +594,14 @@ def _handle_pending(trade: dict[str, Any], state: Pass) -> None:
 
 def _handle_open(trade: dict[str, Any], state: Pass) -> None:
     symbol, side = trade["symbol"], trade["side"]
+    _sync_entry_order(trade, state)
+    trade = db.get_trade(trade["id"]) or trade
     position = state.positions.get((symbol, side))
+    if position is None:
+        # A fill can land just after the pass's position snapshot. Refresh once
+        # before treating the trade as closed, so a fresh fill is not lost.
+        state.positions = ex.positions()
+        position = state.positions.get((symbol, side))
 
     if position is None:
         # Position gone entirely: cancel whatever is left and reconcile.
@@ -511,6 +664,20 @@ def _handle_open(trade: dict[str, Any], state: Pass) -> None:
             _check_exits(trade, ex.to_decimal(trade.get("filled_qty") or trade.get("qty")), state)
         elif not db.has_check(trade["id"], 5):
             _check_open(trade, state)
+
+    # Every pass, make sure both legs still cover the cumulative fill. This
+    # catches a missed amend or a leg changed outside the bot.
+    if tp_id and sl_id and trade["id"] not in state.exits_checked:
+        qty = _filled_qty(trade)
+        if qty > 0:
+            result, detail = _compare_legs(trade, qty, state.open_orders(symbol))
+            if result != "pass":
+                latest = db.latest_checks([trade["id"]]).get(trade["id"], [])
+                last = next((c for c in latest if c["number"] == 4), None)
+                if not last or last["result"] != result or last["expected"] != str(qty):
+                    sc.record(trade["id"], 4, result, expected=qty, detail=detail)
+                if result == "fail":
+                    log.error("Trade %s: exit check failed: %s", trade["id"], detail)
 
     # Still live: per-trade unrealized PnL from this trade's own entry price.
     mark = ex.to_decimal(position.get("markPrice"))

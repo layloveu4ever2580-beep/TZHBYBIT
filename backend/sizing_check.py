@@ -13,9 +13,10 @@ verified at five stages of its life, and every result is stored in the
 5. ``open``           the live position and both legs while the trade is open
 
 Where the exchange holds less than the target needs, the executor and monitor
-correct it (amend the resting order, or top up and amend the exit legs) instead
-of rejecting the trade. A quantity raised to the exchange minimum makes the
-profit exceed the target; that is tolerated, not an error.
+correct it (amend the resting order, or follow cumulative partial fills and
+amend the exit legs) instead of rejecting the trade. A quantity raised to the
+exchange minimum makes the profit exceed the target; that is tolerated, not an
+error.
 """
 
 from __future__ import annotations
@@ -51,8 +52,8 @@ def record(
     trade_id: int, number: int, result: str,
     expected: Any = None, actual: Any = None, detail: str = "",
 ) -> None:
-    """Store one check result. ``result`` is pass, fail, corrected, unverified
-    or uncorrectable."""
+    """Store one check result. ``result`` is pass, tracking, fail, corrected,
+    unverified or uncorrectable."""
     db.record_check(trade_id, number, STAGES[number], result, expected, actual, detail)
 
 
@@ -110,6 +111,11 @@ def check_profit(
     elif bumped == "max_qty":
         if profit > target_profit:
             _fail(number, f"profit {profit} above target {target_profit} at max qty")
+        if profit <= target_profit - tolerance:
+            _fail(
+                number,
+                f"exchange max qty {qty} yields {profit} at TP, below target {target_profit}",
+            )
     elif profit > target_profit or profit <= target_profit - tolerance:
         _fail(number, f"profit at TP {profit} is not the target {target_profit} (lot step {info['qty_step']})")
 
@@ -240,7 +246,5 @@ def check_open_profit(
     info = ex.instrument(symbol)
     distance = abs(tp - entry_price)
     profit = qty * distance
-    if info["max_qty"] > 0 and qty >= info["max_qty"]:
-        return
     if profit <= target_profit - info["qty_step"] * distance:
         _fail(5, f"position {qty} yields {profit} at TP, below target {target_profit}")

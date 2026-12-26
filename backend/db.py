@@ -4,7 +4,7 @@ Trade lifecycle
 ---------------
 queued     accepted from the webhook, waiting for an executor thread
 pending    limit entry resting on the exchange
-open       entry filled, reduce-only TP limit + SL stop attached
+open       entry has fills, reduce-only TP limit + SL stop track the cumulative fill
 closed     TP or SL filled (or the position disappeared)
 cancelled  resting entry cancelled before it ever filled
 failed     rejected by validation, sizing, margin check or Bybit

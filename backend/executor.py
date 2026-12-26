@@ -24,6 +24,8 @@ _symbol_locks: dict[str, threading.Lock] = collections.defaultdict(threading.Loc
 _locks_guard = threading.Lock()
 _started = False
 
+ENTRY_READBACK_CHECKS = 3
+
 
 def symbol_lock(symbol: str) -> threading.Lock:
     with _locks_guard:
@@ -52,14 +54,47 @@ def _cancel_superseded(trade: dict[str, Any]) -> None:
     """Mirror the Pine script: a new signal replaces the resting entry.
 
     The script calls strategy.cancel() on the previous same-direction limit, so
-    at most one unfilled entry per symbol per side exists at any time. Already
-    filled trades are untouched and keep stacking.
+    a new signal replaces a not-yet-filled entry. Partial fills are left
+    working and tracked by the monitor; they are not duplicates.
     """
     for previous in db.pending_entries(trade["symbol"], trade["side"]):
         if previous["id"] == trade["id"]:
             continue
         if previous.get("entry_order_id"):
-            ex.cancel(previous["symbol"], previous["entry_order_id"])
+            order_id = previous["entry_order_id"]
+            order = ex.open_orders(trade["symbol"]).get(order_id)
+            if order is None:
+                order = ex.order_state(trade["symbol"], order_id)
+                if not order:
+                    continue
+                if ex.to_decimal(order.get("cumExecQty")) > 0:
+                    log.info(
+                        "Trade %s has a fill; leaving it to the monitor",
+                        previous["id"],
+                    )
+                    continue
+            else:
+                if ex.to_decimal(order.get("cumExecQty")) > 0:
+                    log.info(
+                        "Trade %s has a partial fill; leaving its entry order to the monitor",
+                        previous["id"],
+                    )
+                    continue
+                if not _cancel_confirmed(trade["symbol"], order_id):
+                    log.warning(
+                        "Trade %s entry cancel not confirmed; leaving it to the monitor",
+                        previous["id"],
+                    )
+                    continue
+                final = ex.order_state(trade["symbol"], order_id)
+                if not final:
+                    continue
+                if ex.to_decimal(final.get("cumExecQty")) > 0:
+                    log.info(
+                        "Trade %s filled while being superseded; leaving it to the monitor",
+                        previous["id"],
+                    )
+                    continue
         db.update_trade(previous["id"], {
             "status": "cancelled",
             "close_reason": "superseded",
@@ -84,43 +119,78 @@ def _verify_resting(
     trade_id: int, symbol: str, order_id: str, entry: Decimal, qty: Decimal,
     leverage: int,
 ) -> bool:
-    """Entry check 2: read the resting order back from Bybit.
+    """Entry check 2: read the resting order back three times.
 
-    A wrong quantity or price is amended in place. If that does not fix it the
-    order is cancelled and the trade fails. If the cancel cannot be confirmed
-    the trade stays pending, with the problem on it, so the monitor still
-    tracks the order instead of leaving it live with nothing watching it.
-    Returns False when the trade was failed.
+    Each wrong quantity or price is amended before the next read-back. If the
+    order is still wrong after the third check it is cancelled and the trade
+    fails. If the cancel cannot be confirmed the trade stays pending, with the
+    problem on it, so the monitor still tracks the order instead of leaving it
+    live with nothing watching it. Returns False when the trade was failed.
     """
-    try:
-        found = sizing_check.check_resting_order(2, symbol, order_id, entry, qty)
-    except sizing_check.SizingCheckError as exc:
-        problem = str(exc)
-    except ex.BybitError as exc:
-        log.warning("Trade %s: entry check 2 skipped, read-back failed: %s", trade_id, exc)
-        sizing_check.record(trade_id, 2, "unverified", expected=qty, detail=str(exc))
-        return True
-    else:
-        result = "pass" if found else "unverified"
-        if not found:
-            log.warning("Trade %s: entry check 2 could not find order %s", trade_id, order_id)
-        sizing_check.record(trade_id, 2, result, expected=qty,
-                            actual=qty if found else None, detail=order_id)
-        return True
+    problem = ""
+    amended = False
+    for check in range(1, ENTRY_READBACK_CHECKS + 1):
+        try:
+            found = sizing_check.check_resting_order(2, symbol, order_id, entry, qty)
+        except sizing_check.SizingCheckError as exc:
+            problem = str(exc)
+        except ex.BybitError as exc:
+            log.warning(
+                "Trade %s: entry read-back %d/%d failed: %s",
+                trade_id, check, ENTRY_READBACK_CHECKS, exc,
+            )
+            if check == ENTRY_READBACK_CHECKS:
+                sizing_check.record(trade_id, 2, "unverified", expected=qty, detail=str(exc))
+                return True
+            continue
+        else:
+            if found:
+                result = "corrected" if amended else "pass"
+                sizing_check.record(
+                    trade_id, 2, result, expected=qty, actual=qty,
+                    detail=f"{order_id}; read-back {check}/{ENTRY_READBACK_CHECKS}",
+                )
+                return True
+            problem = f"entry order {order_id} not found on Bybit"
+            if check == ENTRY_READBACK_CHECKS:
+                log.warning("Trade %s: %s", trade_id, problem)
+                sizing_check.record(trade_id, 2, "unverified", expected=qty, detail=problem)
+                return True
+            log.warning(
+                "Trade %s: %s; retrying read-back %d/%d",
+                trade_id, problem, check + 1, ENTRY_READBACK_CHECKS,
+            )
+            continue
 
-    log.error("Trade %s: %s; amending the order", trade_id, problem)
-    try:
-        ex.amend_order(symbol, order_id, qty=qty, price=entry)
-        sizing_check.check_resting_order(2, symbol, order_id, entry, qty)
-    except (sizing_check.SizingCheckError, ex.BybitError) as exc:
-        log.error("Trade %s: amend did not fix the entry order: %s", trade_id, exc)
-    else:
-        sizing_check.record(trade_id, 2, "corrected", expected=qty, actual=qty,
-                            detail=f"amended in place: {problem}"[:500])
-        return True
+        if check < ENTRY_READBACK_CHECKS:
+            log.error(
+                "Trade %s: %s; amending before read-back %d/%d",
+                trade_id, problem, check + 1, ENTRY_READBACK_CHECKS,
+            )
+            try:
+                ex.amend_order(symbol, order_id, qty=qty, price=entry)
+                amended = True
+            except ex.BybitError as exc:
+                log.error("Trade %s: amend failed: %s", trade_id, exc)
+        else:
+            log.error(
+                "Trade %s: %s after %d read-backs",
+                trade_id, problem, ENTRY_READBACK_CHECKS,
+            )
 
     sizing_check.record(trade_id, 2, "fail", expected=qty, detail=problem)
     if _cancel_confirmed(symbol, order_id):
+        final = ex.order_state(symbol, order_id)
+        filled = ex.to_decimal(final.get("cumExecQty"))
+        if not final or filled > 0:
+            # The order may have filled while it was being corrected. Keep the
+            # trade pending so the monitor attaches exits to the real quantity.
+            log.warning(
+                "Trade %s: entry order ended with %s filled; leaving it to the monitor",
+                trade_id, filled,
+            )
+            db.update_trade(trade_id, {"error": problem[:500]})
+            return True
         _fail(trade_id, problem, qty=float(qty), leverage=leverage,
               entry_order_id=order_id)
         return False

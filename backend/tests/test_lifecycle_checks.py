@@ -73,13 +73,25 @@ class RestingOrderTests(Base):
         amend.assert_called_once_with("XYZUSDT", "o1", qty=D("7.6"), price=ENTRY)
         self.assertEqual(self.checks()[2]["result"], "corrected")
 
+    def test_third_readback_can_correct_the_order(self):
+        bad = {"o1": {"qty": "7.0", "price": "100.00"}}
+        good = {"o1": {"qty": "7.6", "price": "100.00"}}
+        with mock.patch.object(ex, "open_orders", side_effect=[bad, bad, good]), \
+                mock.patch.object(ex, "amend_order") as amend:
+            self.assertTrue(self.verify())
+        self.assertEqual(amend.call_count, 2)
+        self.assertEqual(self.checks()[2]["result"], "corrected")
+
     def test_unfixable_order_is_cancelled_and_trade_failed(self):
         bad = {"o1": {"qty": "7.0", "price": "100.00"}}
-        # check, post-amend check, then the cancel confirmation sees it gone.
-        with mock.patch.object(ex, "open_orders", side_effect=[bad, bad, {}]), \
-                mock.patch.object(ex, "amend_order"), \
+        # Three read-backs all show the wrong quantity, then the cancel is confirmed.
+        with mock.patch.object(ex, "open_orders", side_effect=[bad, bad, bad, {}]), \
+                mock.patch.object(ex, "order_state", return_value={
+                    "cumExecQty": "0", "orderStatus": "Cancelled"}), \
+                mock.patch.object(ex, "amend_order") as amend, \
                 mock.patch.object(ex, "cancel", return_value=True) as cancel:
             self.assertFalse(self.verify())
+        self.assertEqual(amend.call_count, 2)
         cancel.assert_called_once_with("XYZUSDT", "o1")
         self.assertEqual(self.trade()["status"], "failed")
         self.assertEqual(self.checks()[2]["result"], "fail")
@@ -99,6 +111,20 @@ class RestingOrderTests(Base):
         with mock.patch.object(ex, "open_orders", side_effect=ex.BybitError("down")):
             self.assertTrue(self.verify())
         self.assertEqual(self.checks()[2]["result"], "unverified")
+
+    def test_wrong_order_with_fill_is_left_for_monitor(self):
+        db.update_trade(self.trade_id, {"entry_order_id": "o1"})
+        bad = {"o1": {"qty": "7.0", "price": "100.00"}}
+        with mock.patch.object(ex, "open_orders", side_effect=[bad, bad, bad, {}]), \
+                mock.patch.object(ex, "order_state", return_value={
+                    "cumExecQty": "5.1", "avgPrice": "100",
+                    "orderStatus": "PartiallyFilledCanceled"}), \
+                mock.patch.object(ex, "amend_order"), \
+                mock.patch.object(ex, "cancel", return_value=True):
+            self.assertTrue(self.verify())
+        trade = self.trade()
+        self.assertEqual(trade["status"], "pending")
+        self.assertEqual(trade["entry_order_id"], "o1")
 
 
 class FillTests(Base):
@@ -207,6 +233,171 @@ class OpenTradeTests(Base):
         db.record_check(self.trade_id, 3, "filled", "corrected")
         latest = db.latest_checks([self.trade_id])[self.trade_id]
         self.assertEqual([(c["number"], c["result"]) for c in latest], [(3, "corrected")])
+
+
+class PartialFillTests(Base):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(monitor.sc.ex, "instrument", return_value=INFO)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def state(self, **overrides):
+        state = mock.Mock()
+        state.orders = {}
+        state.exits_checked = set()
+        state.counts = {"filled": 0, "repaired": 0, "updated": 0,
+                        "closed": 0, "cancelled": 0, "imported": 0}
+        state.positions = {}
+        state.open_orders = mock.Mock(return_value={})
+        for key, value in overrides.items():
+            setattr(state, key, value)
+        return state
+
+    def legs(self, qty):
+        return {
+            "tp1": {"qty": qty, "price": "101.30"},
+            "sl1": {"qty": qty, "triggerPrice": "99.00"},
+        }
+
+    def test_partial_entry_is_not_cancelled_and_exits_track_it(self):
+        db.update_trade(self.trade_id, {"entry_order_id": "o1"})
+        trade = self.trade()
+        state = self.state()
+        state.open_orders.return_value = {
+            "o1": {"cumExecQty": "5.1", "avgPrice": "100", "qty": "7.6"}
+        }
+        with mock.patch.object(ex, "cancel") as cancel, \
+                mock.patch.object(ex, "place_tp_limit", return_value="tp1") as tp, \
+                mock.patch.object(ex, "place_sl_stop", return_value="sl1") as sl, \
+                mock.patch.object(ex, "place_limit_entry") as extra_entry, \
+                mock.patch.object(ex, "open_orders", return_value=self.legs("5.1")):
+            monitor._handle_pending(trade, state)
+        cancel.assert_not_called()
+        extra_entry.assert_not_called()
+        tp.assert_called_once_with("XYZUSDT", "Buy", D("5.1"), TP)
+        sl.assert_called_once_with("XYZUSDT", "Buy", D("5.1"), SL)
+        saved = self.trade()
+        self.assertEqual(saved["status"], "open")
+        self.assertAlmostEqual(saved["filled_qty"], 5.1)
+        self.assertEqual(saved["entry_order_id"], "o1")
+        self.assertEqual(self.checks()[3]["result"], "tracking")
+
+    def test_later_fill_amends_exits_to_cumulative_quantity(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "filled_qty": 5.1, "qty": 5.1, "entry_price": 100.0,
+            "entry_order_id": "o1", "tp_order_id": "tp1", "sl_order_id": "sl1",
+        })
+        state = self.state()
+        state.positions = {("XYZUSDT", "Buy"): {"size": "7.6", "markPrice": "100"}}
+        state.open_orders.return_value = {
+            "o1": {"cumExecQty": "7.6", "avgPrice": "100"},
+            **self.legs("5.1"),
+        }
+        with mock.patch.object(ex, "open_orders", side_effect=[self.legs("5.1"), self.legs("7.6")]), \
+                mock.patch.object(ex, "amend_order") as amend:
+            monitor._handle_open(self.trade(), state)
+        self.assertEqual(amend.call_count, 2)
+        amend.assert_any_call("XYZUSDT", "tp1", qty=D("7.6"), price=TP)
+        amend.assert_any_call("XYZUSDT", "sl1", qty=D("7.6"), trigger_price=SL)
+        saved = self.trade()
+        self.assertAlmostEqual(saved["filled_qty"], 7.6)
+        self.assertEqual(saved["entry_order_id"], "o1")
+
+    def test_dead_partial_entry_tops_up_the_remainder(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "filled_qty": 5.1, "qty": 5.1, "entry_price": 100.0,
+            "entry_order_id": "o1", "tp_order_id": "tp1", "sl_order_id": "sl1",
+        })
+        state = self.state()
+        state.positions = {("XYZUSDT", "Buy"): {"size": "5.1", "markPrice": "100"}}
+        state.open_orders.return_value = {
+            "top2": {"cumExecQty": "0"}, **self.legs("5.1"),
+        }
+        with mock.patch.object(ex, "order_state", return_value={
+                    "cumExecQty": "5.1", "avgPrice": "100", "orderStatus": "Cancelled"}), \
+                mock.patch.object(ex, "open_orders", return_value=self.legs("5.1")), \
+                mock.patch.object(ex, "available_balance", return_value=D("1000")), \
+                mock.patch.object(ex, "place_limit_entry", return_value="top2") as place:
+            monitor._handle_open(self.trade(), state)
+        place.assert_called_once_with("XYZUSDT", "Buy", D("2.5"), ENTRY)
+        saved = self.trade()
+        self.assertIsNone(saved["entry_order_id"])
+        self.assertEqual(saved["topup_order_id"], "top2")
+
+    def test_partial_topup_is_followed_by_the_remaining_quantity(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "filled_qty": 5.1, "qty": 5.1, "entry_price": 100.0,
+            "tp_order_id": "tp1", "sl_order_id": "sl1",
+            "topup_order_id": "top1", "topup_qty": 2.5,
+        })
+        state = self.state()
+        state.open_orders.return_value = {"top1": {"cumExecQty": "1.0", "avgPrice": "100"}}
+        with mock.patch.object(ex, "open_orders", side_effect=[{}, self.legs("5.1"), self.legs("6.1")]), \
+                mock.patch.object(ex, "order_state", return_value={
+                    "cumExecQty": "1.0", "avgPrice": "100",
+                    "orderStatus": "PartiallyFilledCanceled"}), \
+                mock.patch.object(ex, "amend_order"), \
+                mock.patch.object(ex, "cancel") as cancel, \
+                mock.patch.object(ex, "available_balance", return_value=D("1000")), \
+                mock.patch.object(ex, "place_limit_entry", return_value="top2") as place:
+            self.assertTrue(monitor._settle_topup(self.trade(), state))
+        cancel.assert_called_once_with("XYZUSDT", "top1")
+        place.assert_called_once_with("XYZUSDT", "Buy", D("1.5"), ENTRY)
+        saved = self.trade()
+        self.assertEqual(saved["topup_order_id"], "top2")
+        self.assertAlmostEqual(saved["filled_qty"], 6.1)
+
+    def test_five_partial_fills_end_with_full_exit_quantity(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "filled_qty": 1.0, "qty": 1.0, "entry_price": 100.0,
+            "entry_order_id": "o1", "tp_order_id": "tp1", "sl_order_id": "sl1",
+        })
+        state = self.state()
+        state.positions = {("XYZUSDT", "Buy"): {"size": "7.6", "markPrice": "100"}}
+        previous = 1.0
+        for filled in (2.5, 4.0, 6.0, 7.6):
+            state.open_orders.return_value = {
+                "o1": {"cumExecQty": str(filled), "avgPrice": "100"},
+                **self.legs(str(filled)),
+            }
+            with mock.patch.object(ex, "open_orders", side_effect=[
+                        self.legs(str(previous)), self.legs(str(filled))]), \
+                    mock.patch.object(ex, "amend_order") as amend:
+                monitor._handle_open(self.trade(), state)
+            amend.assert_any_call("XYZUSDT", "tp1", qty=D(str(filled)), price=TP)
+            amend.assert_any_call("XYZUSDT", "sl1", qty=D(str(filled)), trigger_price=SL)
+            previous = filled
+        self.assertAlmostEqual(self.trade()["filled_qty"], 7.6)
+
+    def test_fresh_fill_survives_stale_position_snapshot(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "filled_qty": 5.1, "qty": 5.1, "entry_price": 100.0,
+            "entry_order_id": "o1", "tp_order_id": "tp1", "sl_order_id": "sl1",
+        })
+        state = self.state()
+        state.positions = {}
+        state.open_orders.return_value = {
+            "o1": {"cumExecQty": "5.1", "avgPrice": "100"}, **self.legs("5.1"),
+        }
+        fresh = {("XYZUSDT", "Buy"): {"size": "5.1", "markPrice": "100"}}
+        with mock.patch.object(ex, "positions", return_value=fresh), \
+                mock.patch.object(ex, "open_orders", return_value=self.legs("5.1")), \
+                mock.patch.object(ex, "cancel") as cancel:
+            monitor._handle_open(self.trade(), state)
+        cancel.assert_not_called()
+        self.assertEqual(self.trade()["status"], "open")
+
+    def test_close_cancels_a_still_working_entry(self):
+        db.update_trade(self.trade_id, {
+            "status": "open", "entry_order_id": "o1", "filled_qty": 5.1, "qty": 5.1,
+        })
+        state = self.state()
+        with mock.patch.object(ex, "cancel") as cancel, \
+                mock.patch.object(ex, "open_orders", return_value={}):
+            monitor._close(self.trade(), "test", state)
+        cancel.assert_any_call("XYZUSDT", "o1")
+        self.assertIsNone(self.trade()["entry_order_id"])
 
 
 if __name__ == "__main__":

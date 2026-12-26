@@ -1,6 +1,13 @@
-ad# Bybit Money Management Bot
+# Bybit Money Management Bot
 
 A trading bot that receives webhook signals from TradingView, automatically calculates position sizes based on a target profit, and places orders on Bybit. Includes a React dashboard for monitoring trades in real time.
+
+The repository is four parts that work together but ship independently:
+
+- **`backend/` + `frontend/`** — the live trading bot and its dashboard (this is the bulk of the README).
+- **`pinescript/`** — the TradingView strategy that generates the webhook signals.
+- **`extension/`** — StratOptimizer, a Chrome side-panel tool for sweeping the strategy's inputs and building trade reports. See [Browser extension](#browser-extension-stratoptimizer).
+- **`sweep-runner/`** — OPBOT, a planned cloud tool that finds the best EMA settings per Bybit USDT perpetual. See [OPBOT sweep runner](#opbot-sweep-runner).
 
 ## Features
 
@@ -31,6 +38,7 @@ size position -> set leverage -> place LIMIT entry
     |
     v  monitor loop (every 5s)
 entry filled?      -> attach reduce-only TP limit + SL stop
+more fills?        -> amend TP/SL to the cumulative filled qty
 TP or SL filled?   -> cancel the sibling, close the record
 position gone?     -> reconcile and clean up
 ```
@@ -55,8 +63,18 @@ Position size comes from the target profit and the limit entry price: `qty = tar
 │       ├── App.jsx           Dashboard shell, take profit, stats, trade table
 │       ├── TradingPairs.jsx  Add pairs and set per-symbol leverage
 │       └── index.css         Pastel theme, day and night
-├── pinescript/             TradingView Pine Script strategy
-│   └── 4ema_fib_strategy.pine
+├── pinescript/             TradingView Pine Script strategies
+│   ├── 4ema_fib_strategy.pine              4 EMA + Fib strategy with webhook alerts
+│   └── trade_status_labels_strategy.pine   Same strategy with numbered on-chart trade labels
+├── extension/              StratOptimizer Chrome extension (input sweeps + reports)
+│   ├── manifest.json       MV3 manifest, side panel + content scripts
+│   └── src/
+│       ├── background.js     Service worker
+│       ├── bridge.js         MAIN-world bridge into TradingView's chart model
+│       ├── content.js        Isolated-world content script
+│       └── panel/            Side panel UI (optimize, reports, monthly)
+├── reports/                Generated report workbooks
+│   └── output/             .xlsx exports land here
 ├── Dockerfile              Multi-stage: builds React, runs Flask
 ├── docker-compose.yml
 └── render.yaml
@@ -78,16 +96,16 @@ Position size comes from the target profit and the limit entry price: `qty = tar
 The limit price comes from the signal; the bot derives the quantity so that `qty * |tp - limit|` equals the target profit. Each trade is verified five times, one check per stage of its life (`backend/sizing_check.py`), and every result is stored per trade:
 
 1. **pre_placement**: the quantity is re-derived from the formula (and the stored signal, current target and order payload are compared) before anything is sent
-2. **order_accepted**: the resting limit order is read back from Bybit and its quantity and price compared
+2. **order_accepted**: the resting limit order is read back up to three times, with an amend between failed checks, and its quantity and price compared
 3. **filled**: the filled quantity is compared with what the target profit needs
 4. **exits_attached**: the TP and SL legs are read back from Bybit and compared with the position quantity and the signal's TP/SL prices
 5. **open**: on a later monitor pass, the live position, both legs and the profit at TP are checked again
 
-When the exchange holds less than the target needs, the bot corrects it instead of rejecting the trade. A wrong resting order is amended in place (check 2). A short fill gets a top-up limit order at the trade's own limit for the missing quantity (check 3); when it fills, the existing TP and SL legs are amended to the new total, so no extra conditional orders are created and the 10-per-symbol cap is unaffected. A top-up needs free margin within `MARGIN_UTILISATION` and is never raised to the exchange minimum; if it cannot be placed the trade keeps running at the filled size and the check is recorded as `uncorrectable`. Legs that differ are amended (checks 4 and 5).
+When the exchange holds less than the target needs, the bot corrects it instead of rejecting the trade. A wrong resting order is amended in place (check 2). A partially filled entry is left working; every monitor pass reads its cumulative fill and amends the existing TP and SL legs to match. If the entry order ends with a shortfall, a top-up limit order is placed at the trade's own limit for the missing quantity (check 3). A top-up can partial-fill too, so the monitor keeps adding the remaining quantity until the target is reached. A top-up needs free margin within `MARGIN_UTILISATION` and is never raised to the exchange minimum; if it cannot be placed the trade keeps running at the filled size and the check is recorded as `uncorrectable`. Legs that differ are amended (checks 4 and 5).
 
-Failure behaviour: if check 1 fails nothing is sent and the trade is `failed` with the reason. If check 2 cannot be fixed the order is cancelled and the cancel is confirmed on Bybit before the trade is marked `failed`; if the cancel cannot be confirmed the trade stays `pending` with the problem in `error` and a critical log line, so the monitor still tracks the order. If Bybit cannot return the data for a check the result is `unverified` and the trade continues. A quantity raised to the exchange minimum quantity or notional makes the profit exceed the target; that is accepted.
+Failure behaviour: if check 1 fails nothing is sent and the trade is `failed` with the reason. If check 2 cannot be fixed the order is cancelled and the cancel is confirmed on Bybit before the trade is marked `failed`; if the cancel cannot be confirmed the trade stays `pending` with the problem in `error` and a critical log line, so the monitor still tracks the order. If Bybit cannot return the data for a check the result is `unverified` and the trade continues. A quantity raised to the exchange minimum quantity or notional makes the profit exceed the target; that is accepted. If the exchange maximum quantity cannot reach the target, check 1 fails and no order is sent.
 
-Results are `pass`, `corrected`, `uncorrectable`, `unverified` or `fail`. Read them from `GET /api/trades/:id/checks` (full history) or the `checks` field of each trade in `GET /api/trades` (latest per check). Run the tests from `backend/` with `python -m unittest discover -s tests -v`.
+Results are `pass`, `tracking`, `corrected`, `uncorrectable`, `unverified` or `fail`. Read them from `GET /api/trades/:id/checks` (full history) or the `checks` field of each trade in `GET /api/trades` (latest per check). Run the tests from `backend/` with `python -m unittest discover -s tests -v`.
 
 ## Exchange limits that shape the design
 
@@ -98,7 +116,7 @@ This matters for backtest parity: the Pine script runs `pyramiding=50`, which th
 Three other deliberate divergences:
 
 - **Opposite directions.** Bybit nets positions, so a short entry while longs are open would reduce them instead of opening a short. The bot rejects opposite-direction signals while a trade on that symbol is active. Set `allow_opposite_direction` in settings to permit them.
-- **Partial fills.** If a resting entry is partially filled, the bot cancels the remainder and attaches exits to the filled quantity, keeping one trade to one exit pair.
+- **Partial fills.** The entry order stays on the book. Every monitor pass reads the cumulative fill and amends the TP and SL to that quantity, so an order filled in several pieces ends with the full quantity protected. The entry is only replaced by top-up orders if it ends or is cancelled with a shortfall.
 - **Target hit before fill.** The script only cancels a resting entry when it is flat, so the bot does the same. Once trades are stacked on a symbol, a resting entry survives until it fills or a newer signal supersedes it.
 
 ## Quick Start
@@ -151,6 +169,7 @@ docker compose up --build
 | `DEFAULT_TARGET_PROFIT` | Initial target profit in USDT | `10` |
 | `MARGIN_UTILISATION` | Fraction of free margin the bot may commit | `0.95` |
 | `DB_PATH` | SQLite database path | `backend/data/trades.db` |
+| `LOG_LEVEL` | Logging level (`DEBUG`, `INFO`, `WARNING`, ...) | `INFO` |
 
 **If `WEBHOOK_SECRET` is empty, `/webhook` accepts any request that can reach it and will open live positions.** Always set it before exposing the bot to the internet.
 
@@ -187,6 +206,15 @@ Pine's `alert()` can only send a body, so authenticate through the URL: `https:/
 2. Create an alert with condition set to **"alert() function calls only"**
 3. Set the webhook URL to `https://your-server/webhook?token=YOUR_SECRET`
 4. The alert fires on the confirmation bar close, before the limit entry fills, so the bot places the resting entry itself
+
+### The Pine scripts
+
+Two versions of the same 4 EMA + Fibonacci strategy live in `pinescript/`:
+
+- **`4ema_fib_strategy.pine`** — the version that sends webhook alerts to the bot. Both scripts run `pyramiding=50` and model Bybit taker fees (`commission_value=0.055`) plus 2 ticks of slippage.
+- **`trade_status_labels_strategy.pine`** — the same strategy with numbered on-chart trade labels, used as the source of truth for win/loss tracking and for the extension's reports.
+
+Because TradingView holds one net position per symbol, the built-in Strategy Tester does not describe the fib brackets accurately: winners get truncated by opposite signals before take profit. The scripts carry their own independent trade tracker (resolving each confirmed signal from its own fib levels by price touches) which is what the on-chart labels and the extension read, rather than the Strategy Tester.
 
 ## API Endpoints
 
@@ -230,6 +258,29 @@ qty = target_profit / |tp - limit|
 rounded down to the lot step, then raised to the exchange minimum quantity or notional if needed. Changing it affects trades placed **afterwards**; trades already resting or open keep the size they were given.
 
 The take profit and stop loss **prices** come from the Pine script's Fib levels and are used as sent, which keeps the bot's risk identical to the backtest.
+
+## Browser extension (StratOptimizer)
+
+`extension/` is a separate Chrome (Manifest V3) side-panel extension for tuning and reporting on the Pine strategy. It is independent of the trading bot: it drives TradingView directly and does not talk to the backend.
+
+What it does:
+
+- **Optimize** — sweeps a Pine strategy's inputs across ranges you define, reads each result from the strategy's own Pine `table` and the Strategy Tester, and reports the best combination for the metric you choose. A combination cap guards against ranges that expand into tens of thousands of runs.
+- **Run-id handshake** — the strategy declares an `Optimizer Run ID` input and echoes it into a `RUN` row of its results table. The optimizer writes a new id with every combination and accepts only a read that echoes it back, which is proof the numbers belong to the combination just written. That replaces the fixed step delay, which existed only to cover the race where the previous combination's values get read twice and mistaken for settled. Step delay drops to 0, poll to 50ms. Hit **Use fast timing** in the Optimize tab once the handshake is detected. Strategies without it still work, on the old delay-based timing.
+- **Skip reordered duplicates** — the 4 EMA lengths reach the strategy's logic only through `math.max`/`math.min` of the whole set, so `{20,50,100,200}` and `{200,100,50,20}` are the same backtest. When numbered inputs like `EMA 1–4 Length` are swept together, the optimizer tests each *set* of values once instead of all 24 orderings, which cuts a four-axis sweep by up to 24x (20 values per axis: 160,000 combos becomes 8,855). Before relying on it, the run writes one combination and a swapped version of it to the chart and compares the full metric signature; if anything changes, that group runs in full and the report says why. Toggle it off in the Optimize tab's Configuration block.
+- **Reports** — stores each optimization run, with filtering, sorting, a heatmap view, and CSV/JSON export.
+- **Monthly** — builds a win/loss grid (one column per month, two rows per symbol) as an Excel workbook, using the months from the strategy's own Backtesting Date Range. It attributes each trade to its confirmation candle and refuses to build unless its replay reproduces the strategy's own win/loss table, unless you override that. Generated workbooks land in `reports/output/`.
+- **Settings** — run timing (step delay, poll interval, stable-sample count, settle timeout), a combination cap, and an optional chime when a run finishes.
+
+It reads values through TradingView's internal chart model rather than by scraping rendered pixels, so results come straight from the strategy's Pine `table` cells and the Strategy Tester report.
+
+### Loading it
+
+1. Open `chrome://extensions` and enable **Developer mode**
+2. Click **Load unpacked** and select the `extension/` folder
+3. Open a TradingView chart with a Pine strategy applied, then open the StratOptimizer side panel and hit **Detect**
+
+The extension only runs on `tradingview.com/chart/*` pages. It stores runs locally with the `storage`/`unlimitedStorage` permissions and needs a valid TradingView session; it does not bypass any TradingView paywall.
 
 ## Deployment (DigitalOcean Droplet)
 
@@ -467,6 +518,102 @@ Check `docker compose logs` for the rejection reason. Signals are refused when t
 - [ ] Basic auth in front of the dashboard
 
 The write path to Bybit (`place_order`, the stop's `triggerDirection` polarity, and the field shapes returned on a real fill) is exercised for the first time by your first live signal. Read-only diagnostics cannot cover it. Consider one minimum-size trade on a cheap symbol as a deliberate first test.
+
+## OPBOT sweep runner
+
+`sweep-runner/` finds the best EMA settings for each Bybit USDT perpetual with the strategy in `pinescript/`. Its full guide is [sweep-runner/OPBOT.md](sweep-runner/OPBOT.md).
+
+Status: the coin filter, sweep plan, ranking, settings page and checkpoint file are built and tested. The Chrome driver, letter loop and cloud packaging are not built yet.
+
+### Mind map
+
+```mermaid
+mindmap
+  root((TZHBYBIT))
+    Trading bot
+      backend
+        main.py webhook and API
+        executor.py sizing and entry
+        monitor.py fills and exits
+        exchange.py Bybit V5 client
+        db.py SQLite trades
+      frontend
+        React dashboard
+        Trading pairs and leverage
+      Rules
+        One TP and SL per trade
+        Target profit sets size
+        Five-stage sizing check
+    Pine strategy
+      4ema_fib_strategy.pine
+        4 EMA ribbon
+        Fib entry, TP and SL
+        Webhook alert JSON
+        Section 8.5 trade tracker
+      trade_status_labels_strategy.pine
+    StratOptimizer extension
+      Optimize tab
+        Parameter ranges
+        Run ID handshake
+        Duplicate skip
+      Reports tab
+      Monthly tab
+    OPBOT sweep runner
+      Coin list
+        Bybit instruments-info API
+        USDT linear perpetuals
+        Leverage 20x or more
+        Listed 365 days or more
+        30m candles on day 365 ago
+        Letter groups, digits first
+      Sweep plan
+        Sweep A, EMA 1
+          50 to 550, step 1
+          501 runs
+          EMA 4 fixed at 1000
+        Sweep B, EMA 4
+          600 to 1500, step 3
+          301 runs
+          EMA 1 = best from sweep A
+        EMA 2 and EMA 3 fixed at 550
+        802 runs per coin
+      Ranking
+        Win rate metric
+        30 resolved trades minimum
+        Best run per coin
+        Top 3 per letter
+      Settings page
+        Loopback only, 127.0.0.1
+        Origin check on save
+        Saves data/settings.json
+      Checkpoint
+        Atomic state.json write
+        Resume after restart
+      Built and tested
+        35 unit tests
+      Not built yet
+        Chrome driver
+        Letter loop
+        Docker image
+        Droplet
+      Risks
+        TradingView terms
+        Overfitting
+        Small samples
+```
+
+### Sweep order
+
+```
+Coin list (Bybit API)
+  -> filter: USDT, 20x+, 1 year history
+  -> per coin:
+       sweep A: EMA 1 (EMA 4 = 1000)
+         -> best EMA 1 for this coin
+       sweep B: EMA 4 (EMA 1 = best from A)
+  -> rank by win rate after each letter
+  -> report: top 3 per letter
+```
 
 ## License
 

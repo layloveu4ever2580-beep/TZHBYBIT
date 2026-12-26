@@ -68,6 +68,20 @@ class SizingCheckTests(unittest.TestCase):
             self.assertEqual(sizing["bumped_to"], "min_notional")
             self.presubmit(qty, sizing)
 
+    def test_max_qty_cap_below_target_fails(self):
+        info = dict(INFO, max_qty=D("5"))
+        with mock.patch.dict(ex._instruments, {"XYZUSDT": info}):
+            qty, sizing = sized()
+            self.assertEqual(sizing["bumped_to"], "max_qty")
+            with self.assertRaisesRegex(sc.SizingCheckError, r"max qty"):
+                self.presubmit(qty, sizing)
+
+    def test_open_profit_at_max_qty_below_target_fails(self):
+        info = dict(INFO, max_qty=D("5"))
+        with mock.patch.dict(ex._instruments, {"XYZUSDT": info}):
+            with self.assertRaisesRegex(sc.SizingCheckError, r"check 5"):
+                sc.check_open_profit("XYZUSDT", D("5"), ENTRY, TP, TARGET)
+
     def test_payload_mismatch_fails(self):
         with self.assertRaisesRegex(sc.SizingCheckError, r"check 1/5"):
             sc.check_payload(1, "XYZUSDT", ENTRY, D("7.55"))  # off the lot step
